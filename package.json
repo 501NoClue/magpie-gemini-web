@@ -7,11 +7,11 @@
   "exports": "./index.mjs",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/BUKOWSKIREAL/magpie-gemini-web.git"
+    "url": "git+https://github.com/501NoClue/magpie-gemini-web.git"
   },
-  "homepage": "https://github.com/BUKOWSKIREAL/magpie-gemini-web#readme",
+  "homepage": "https://github.com/501NoClue/magpie-gemini-web#readme",
   "bugs": {
-    "url": "https://github.com/BUKOWSKIREAL/magpie-gemini-web/issues"
+    "url": "https://github.com/501NoClue/magpie-gemini-web/issues"
   },
   "publishConfig": {
     "access": "public",

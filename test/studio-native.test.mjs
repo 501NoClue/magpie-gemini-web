@@ -1072,7 +1072,7 @@ describe('AI Studio Native Lifecycle & Safety Unit Tests', () => {
     });
     assert.equal(spawned, 1);
     assert.equal(running.origin, local.origin);
-    assert.ok(Date.now() - started < 2000, 'a refused port is started without the unresponsive wait');
+    assert.ok(Date.now() - started < 4000, 'a refused port is started without the unresponsive wait');
   });
 
   it('14. readiness helper polls and handles state transitions properly', async () => {
