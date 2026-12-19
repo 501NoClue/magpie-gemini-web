@@ -2,7 +2,7 @@
 
 The plugin's default backend is built from the upstream commit and toolchain recorded in `lib/backend-release.json`, with `patches/argon.patch` applied. The builder overrides the backend's displayed version with the release version. Six binaries are pinned by SHA-256 in the same JSON file, along with `patchSha256` for `patches/argon.patch`. The build does not include the developer's uncommitted backend sources, local data or credentials.
 
-The current pin is `4.37.0-magpie.2` (tag `backend-v4.37.0-magpie.2`), built from upstream v4.37.0 commit `56db53eac3fb45d290db4ece3e99b3c0c4c86b1a`. The SHA-256 of `patches/argon.patch` is `87a3092763bd76406a911902a7c12c4a0d4a4b50071a69d3177ff9a2d07d1f45`. The six binaries for this tag are not published yet, so their download URLs return HTTP 404 until a later official backend release. Already published tags, including `backend-v4.36.0-magpie.1` and `backend-v4.35.0-magpie.1`, are left unchanged.
+The current pin is `4.37.0-magpie.2` (tag `backend-v4.37.0-magpie.2`), built from upstream v4.37.0 commit `56db53eac3fb45d290db4ece3e99b3c0c4c86b1a`. The SHA-256 of `patches/argon.patch` is `87a3092763bd76406a911902a7c12c4a0d4a4b50071a69d3177ff9a2d07d1f45`. The six binaries for this tag are not published yet, so their download URLs return HTTP 404 until a later official backend release. Already published tags, including `backend-v4.37.0-magpie.1`, `backend-v4.36.0-magpie.1` and `backend-v4.35.0-magpie.1`, are left unchanged.
 
 For a new backend release:
 
