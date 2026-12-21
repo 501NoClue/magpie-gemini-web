@@ -71,10 +71,10 @@ index d1382a5..dfe085f 100644
    {
 diff --git a/internal/app/argon.go b/internal/app/argon.go
 new file mode 100644
-index 0000000..1d7865c
+index 0000000..19f6310
 --- /dev/null
 +++ b/internal/app/argon.go
-@@ -0,0 +1,225 @@
+@@ -0,0 +1,232 @@
 +package app
 +
 +import (
@@ -100,15 +100,22 @@ index 0000000..1d7865c
 +// v4.29 起 Argon 改名为 Carbon，两个名字都接受；但其它模型和 Argon 的错误档位仍然拒绝。
 +// 当前 mode 8 为避免挂起会带 inner[49]=40，上游因此可能把 Carbon 思考档降为普通档，
 +// 所以 Carbon 的普通名在各档都接受（与上游 v4.30 的模型表说明一致）。
++// 上游有时会省掉整数代际前缀 "4 "（#176：回报 "Carbon" / "Carbon High"），这里一并放行，
++// 与 strict_model.go 的 modelNameMatches 保持一致。
 +func argonDisplayNames(think int) []string {
-+	carbon := []string{"4 Carbon", "Gemini 4 Carbon"}
++	carbon := []string{"4 Carbon", "Gemini 4 Carbon", "Carbon"}
 +	if think == thinkingExtended {
-+		return append(carbon, "4 Argon High", "Gemini 4 Argon High", "4 Carbon High", "Gemini 4 Carbon High")
++		return append(carbon,
++			"4 Argon High", "Gemini 4 Argon High", "Argon High",
++			"4 Carbon High", "Gemini 4 Carbon High", "Carbon High")
 +	}
 +	if think == thinkingMedium {
-+		return append(carbon, "4 Argon", "Gemini 4 Argon", "4 Argon Medium", "Gemini 4 Argon Medium", "4 Carbon Medium", "Gemini 4 Carbon Medium")
++		return append(carbon,
++			"4 Argon", "Gemini 4 Argon", "Argon",
++			"4 Argon Medium", "Gemini 4 Argon Medium", "Argon Medium",
++			"4 Carbon Medium", "Gemini 4 Carbon Medium", "Carbon Medium")
 +	}
-+	return append(carbon, "4 Argon", "Gemini 4 Argon")
++	return append(carbon, "4 Argon", "Gemini 4 Argon", "Argon")
 +}
 +
 +// argonThinkFromHeader 从模型 header 下标 15 取思考档位；最小形式没有这一槽，按普通档。
@@ -402,10 +409,10 @@ index 0000000..6875fd0
 +}
 diff --git a/internal/app/argon_test.go b/internal/app/argon_test.go
 new file mode 100644
-index 0000000..cb5fec6
+index 0000000..8ab431b
 --- /dev/null
 +++ b/internal/app/argon_test.go
-@@ -0,0 +1,635 @@
+@@ -0,0 +1,663 @@
 +package app
 +
 +import (
@@ -543,16 +550,23 @@ index 0000000..cb5fec6
 +		name  string
 +	}{
 +		{thinkingNormal, "4 Carbon"},
++		{thinkingNormal, "Carbon"},
 +		{thinkingMedium, "4 Carbon Medium"},
++		{thinkingMedium, "Carbon Medium"},
 +		{thinkingExtended, "4 Carbon High"},
++		{thinkingExtended, "Carbon High"},
 +		// v4.30's mode-8 request slots can intentionally disable the requested thinking tier.
 +		{thinkingExtended, "4 Carbon"},
++		{thinkingExtended, "Carbon"},
 +		{thinkingMedium, "4 Carbon"},
++		{thinkingMedium, "Carbon"},
 +	}
-+	for _, tc := range cases {
-+		frame := makeSyntheticArgonFrame(hexFlashLite, tc.name, "CARBON_OK")
-+		if err := validateArgonIdentity(frame, argonDisplayNames(tc.think)); err != nil {
-+			t.Errorf("think=%d name=%q: expected Carbon alias to pass, got %v", tc.think, tc.name, err)
++	for _, hexID := range []string{hexFlashLite, hexArgon4} {
++		for _, tc := range cases {
++			frame := makeSyntheticArgonFrame(hexID, tc.name, "CARBON_OK")
++			if err := validateArgonIdentity(frame, argonDisplayNames(tc.think)); err != nil {
++				t.Errorf("hex=%s think=%d name=%q: expected Carbon alias to pass, got %v", hexID, tc.think, tc.name, err)
++			}
 +		}
 +	}
 +}
@@ -726,9 +740,16 @@ index 0000000..cb5fec6
 +		{medHeader, "4 Argon Medium", true},
 +		{highHeader, "4 Argon High", true},
 +		{highHeader, "Gemini 4 Argon High", true},
++		{lowHeader, "Argon", true},
++		{medHeader, "Argon", true},
++		{medHeader, "Argon Medium", true},
++		{highHeader, "Argon High", true},
 +		{lowHeader, "4 Argon High", false},
++		{lowHeader, "Argon High", false},
 +		{medHeader, "4 Argon High", false},
++		{medHeader, "Argon High", false},
 +		{highHeader, "4 Argon", false},
++		{highHeader, "Argon", false},
 +	}
 +	for _, c := range cases {
 +		frame := makeSyntheticArgonFrame(hexArgon4, c.name, "ok")
@@ -770,14 +791,28 @@ index 0000000..cb5fec6
 +		{med, "Gemini 4 Argon Medium", true, false},
 +		{high, "4 Argon High", true, false},
 +		{high, "Gemini 4 Argon High", true, false},
++		{low, "Carbon", true, false},
++		{low, "Argon", true, false},
++		{med, "Argon", true, false},
++		{med, "Argon Medium", true, false},
++		{med, "Carbon Medium", true, false},
++		{high, "Carbon", true, false},
++		{high, "Carbon High", true, false},
++		{high, "Argon High", true, false},
 +		// Tier mismatch within Argon: rejected by Argon identity check, NOT classified as model downgrade cooldown.
 +		{low, "4 Argon High", false, false},
++		{low, "Argon High", false, false},
++		{low, "Carbon High", false, false},
 +		{low, "Gemini 4 Argon High", false, false},
 +		{med, "4 Argon High", false, false},
++		{med, "Argon High", false, false},
++		{med, "Carbon High", false, false},
 +		{med, "Gemini 4 Argon High", false, false},
 +		{high, "4 Argon", false, false},
++		{high, "Argon", false, false},
 +		{high, "Gemini 4 Argon", false, false},
 +		// Silent downgrade to another model family: rejected and converted to ModelDowngradedError under strict_model.
++		{low, "Neon", false, true},
 +		{low, "3.5 Flash-Lite", false, true},
 +		{low, "Gemini 3.5 Flash-Lite", false, true},
 +		{low, "4 Hydrogen", false, true},
