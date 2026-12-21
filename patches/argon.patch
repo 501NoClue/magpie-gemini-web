@@ -71,10 +71,10 @@ index d1382a5..dfe085f 100644
    {
 diff --git a/internal/app/argon.go b/internal/app/argon.go
 new file mode 100644
-index 0000000..1d7865c
+index 0000000..19f6310
 --- /dev/null
 +++ b/internal/app/argon.go
-@@ -0,0 +1,225 @@
+@@ -0,0 +1,232 @@
 +package app
 +
 +import (
@@ -100,15 +100,22 @@ index 0000000..1d7865c
 +// v4.29 起 Argon 改名为 Carbon，两个名字都接受；但其它模型和 Argon 的错误档位仍然拒绝。
 +// 当前 mode 8 为避免挂起会带 inner[49]=40，上游因此可能把 Carbon 思考档降为普通档，
 +// 所以 Carbon 的普通名在各档都接受（与上游 v4.30 的模型表说明一致）。
++// 上游有时会省掉整数代际前缀 "4 "（#176：回报 "Carbon" / "Carbon High"），这里一并放行，
++// 与 strict_model.go 的 modelNameMatches 保持一致。
 +func argonDisplayNames(think int) []string {
-+	carbon := []string{"4 Carbon", "Gemini 4 Carbon"}
++	carbon := []string{"4 Carbon", "Gemini 4 Carbon", "Carbon"}
 +	if think == thinkingExtended {
-+		return append(carbon, "4 Argon High", "Gemini 4 Argon High", "4 Carbon High", "Gemini 4 Carbon High")
++		return append(carbon,
++			"4 Argon High", "Gemini 4 Argon High", "Argon High",
++			"4 Carbon High", "Gemini 4 Carbon High", "Carbon High")
 +	}
 +	if think == thinkingMedium {
-+		return append(carbon, "4 Argon", "Gemini 4 Argon", "4 Argon Medium", "Gemini 4 Argon Medium", "4 Carbon Medium", "Gemini 4 Carbon Medium")
++		return append(carbon,
++			"4 Argon", "Gemini 4 Argon", "Argon",
++			"4 Argon Medium", "Gemini 4 Argon Medium", "Argon Medium",
++			"4 Carbon Medium", "Gemini 4 Carbon Medium", "Carbon Medium")
 +	}
-+	return append(carbon, "4 Argon", "Gemini 4 Argon")
++	return append(carbon, "4 Argon", "Gemini 4 Argon", "Argon")
 +}
 +
 +// argonThinkFromHeader 从模型 header 下标 15 取思考档位；最小形式没有这一槽，按普通档。
@@ -402,10 +409,10 @@ index 0000000..6875fd0
 +}
 diff --git a/internal/app/argon_test.go b/internal/app/argon_test.go
 new file mode 100644
-index 0000000..cb5fec6
+index 0000000..8ab431b
 --- /dev/null
 +++ b/internal/app/argon_test.go
-@@ -0,0 +1,635 @@
+@@ -0,0 +1,663 @@
 +package app
 +
 +import (
@@ -543,16 +550,23 @@ index 0000000..cb5fec6
 +		name  string
 +	}{
 +		{thinkingNormal, "4 Carbon"},
++		{thinkingNormal, "Carbon"},
 +		{thinkingMedium, "4 Carbon Medium"},
++		{thinkingMedium, "Carbon Medium"},
 +		{thinkingExtended, "4 Carbon High"},
++		{thinkingExtended, "Carbon High"},
 +		// v4.30's mode-8 request slots can intentionally disable the requested thinking tier.
 +		{thinkingExtended, "4 Carbon"},
++		{thinkingExtended, "Carbon"},
 +		{thinkingMedium, "4 Carbon"},
++		{thinkingMedium, "Carbon"},
 +	}
-+	for _, tc := range cases {
-+		frame := makeSyntheticArgonFrame(hexFlashLite, tc.name, "CARBON_OK")
-+		if err := validateArgonIdentity(frame, argonDisplayNames(tc.think)); err != nil {
-+			t.Errorf("think=%d name=%q: expected Carbon alias to pass, got %v", tc.think, tc.name, err)
++	for _, hexID := range []string{hexFlashLite, hexArgon4} {
++		for _, tc := range cases {
++			frame := makeSyntheticArgonFrame(hexID, tc.name, "CARBON_OK")
++			if err := validateArgonIdentity(frame, argonDisplayNames(tc.think)); err != nil {
++				t.Errorf("hex=%s think=%d name=%q: expected Carbon alias to pass, got %v", hexID, tc.think, tc.name, err)
++			}
 +		}
 +	}
 +}
@@ -726,9 +740,16 @@ index 0000000..cb5fec6
 +		{medHeader, "4 Argon Medium", true},
 +		{highHeader, "4 Argon High", true},
 +		{highHeader, "Gemini 4 Argon High", true},
++		{lowHeader, "Argon", true},
++		{medHeader, "Argon", true},
++		{medHeader, "Argon Medium", true},
++		{highHeader, "Argon High", true},
 +		{lowHeader, "4 Argon High", false},
++		{lowHeader, "Argon High", false},
 +		{medHeader, "4 Argon High", false},
++		{medHeader, "Argon High", false},
 +		{highHeader, "4 Argon", false},
++		{highHeader, "Argon", false},
 +	}
 +	for _, c := range cases {
 +		frame := makeSyntheticArgonFrame(hexArgon4, c.name, "ok")
@@ -770,14 +791,28 @@ index 0000000..cb5fec6
 +		{med, "Gemini 4 Argon Medium", true, false},
 +		{high, "4 Argon High", true, false},
 +		{high, "Gemini 4 Argon High", true, false},
++		{low, "Carbon", true, false},
++		{low, "Argon", true, false},
++		{med, "Argon", true, false},
++		{med, "Argon Medium", true, false},
++		{med, "Carbon Medium", true, false},
++		{high, "Carbon", true, false},
++		{high, "Carbon High", true, false},
++		{high, "Argon High", true, false},
 +		// Tier mismatch within Argon: rejected by Argon identity check, NOT classified as model downgrade cooldown.
 +		{low, "4 Argon High", false, false},
++		{low, "Argon High", false, false},
++		{low, "Carbon High", false, false},
 +		{low, "Gemini 4 Argon High", false, false},
 +		{med, "4 Argon High", false, false},
++		{med, "Argon High", false, false},
++		{med, "Carbon High", false, false},
 +		{med, "Gemini 4 Argon High", false, false},
 +		{high, "4 Argon", false, false},
++		{high, "Argon", false, false},
 +		{high, "Gemini 4 Argon", false, false},
 +		// Silent downgrade to another model family: rejected and converted to ModelDowngradedError under strict_model.
++		{low, "Neon", false, true},
 +		{low, "3.5 Flash-Lite", false, true},
 +		{low, "Gemini 3.5 Flash-Lite", false, true},
 +		{low, "4 Hydrogen", false, true},
@@ -1991,7 +2026,7 @@ index 0a91957..0ef325a 100644
  				if err != nil || res.AccountID != ids[1] || sent != 1 {
  					t.Fatalf("应换到付费号发出：err=%v 发出 %d 次", err, sent)
 diff --git a/internal/app/conversation.go b/internal/app/conversation.go
-index 5de5923..1711fcd 100644
+index 5de5923..fc90fb2 100644
 --- a/internal/app/conversation.go
 +++ b/internal/app/conversation.go
 @@ -1,6 +1,7 @@
@@ -2015,7 +2050,7 @@ index 5de5923..1711fcd 100644
  	p, slotOK, slotErr := acquireSlot(conv.proxyID)
  	if !slotOK {
  		// 带上会话的号：账号是 0 的失败记录在面板上显示成「匿名」（#138）
-@@ -527,12 +531,16 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
+@@ -527,12 +531,23 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
  	t0 := time.Now()
  	var lastErr error
  	for attempt := 0; attempt < rtCfg().RetryAttempts; attempt++ {
@@ -2025,15 +2060,23 @@ index 5de5923..1711fcd 100644
 +		}
 +		statusCode, raw, ttfb, setCookie, err := geminiRoundTrip(ctx, endpoint, body, geminiHeaders, proxyURL, lineCB, nil)
  		if len(setCookie) > 0 && conv.cookie != "" {
- 			if merged := mergeSetCookie(conv.cookie, setCookie); merged != conv.cookie {
+-			if merged := mergeSetCookie(conv.cookie, setCookie); merged != conv.cookie {
++			if conv.accountID > 0 {
++				if stored := persistAccountSetCookie(conv.accountID, setCookie); stored != "" {
++					conv.cookie = stored
++				} else if merged := mergeSetCookie(conv.cookie, setCookie); merged != conv.cookie {
++					conv.cookie = merged
++				}
++			} else if merged := mergeSetCookie(conv.cookie, setCookie); merged != conv.cookie {
  				conv.cookie = merged
  			}
++			geminiHeaders["Cookie"] = conv.cookie
  		}
 +		err, identityStop := absorbArgonIdentity(err, mc, conv.accountID, strictCheck != nil)
  		// 降级：同一个号重试还是降级，直接交给上层（见 gemini.go 同一处）。
  		var mde *ModelDowngradedError
  		if errors.As(err, &mde) {
-@@ -540,12 +548,26 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
+@@ -540,12 +555,26 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
  				UpstreamModel: mde.Reported, TotalMs: time.Since(t0).Milliseconds(),
  				Emitted: tracker.emitted, EmittedReasoning: rtracker.emitted}, err
  		}
@@ -2060,7 +2103,7 @@ index 5de5923..1711fcd 100644
  			if err == nil && statusCode == 200 {
  				lastErr = fmt.Errorf("续接无内容帧（会话可能已失效，raw %d 字节）", len(raw))
  			} else if err != nil {
-@@ -553,8 +575,10 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
+@@ -553,8 +582,10 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
  			} else {
  				lastErr = fmt.Errorf("upstream HTTP %d: %s", statusCode, truncate(string(raw), 160))
  			}
@@ -2073,7 +2116,7 @@ index 5de5923..1711fcd 100644
  				recordProxyResult(p.ID, false, lastErr.Error())
  			}
  			if tracker.emitted != "" || rtracker.emitted != "" {
-@@ -568,7 +592,9 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
+@@ -568,7 +599,9 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
  				if errors.Is(err, errUpstreamFailureReply) {
  					logf("retry %d/%d: %v", attempt+1, rtCfg().RetryAttempts, err)
  				}
@@ -2084,7 +2127,7 @@ index 5de5923..1711fcd 100644
  			}
  			continue
  		}
-@@ -580,7 +606,9 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
+@@ -580,7 +613,9 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
  			}
  			if attempt < rtCfg().RetryAttempts-1 {
  				logf("retry %d/%d: %v", attempt+1, rtCfg().RetryAttempts, lastErr)
@@ -2095,7 +2138,7 @@ index 5de5923..1711fcd 100644
  			}
  			continue
  		}
-@@ -624,7 +652,7 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
+@@ -624,7 +659,7 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
  //   - 没命中 → 新建会话，首轮发全量拼接的历史（含 tools 指令，把当前上下文交给服务端）。
  //
  // 支持 tools（续接里也解析 ```tool_call``` 围栏）；图片走原单轮路径（callGemini）。
@@ -2104,7 +2147,7 @@ index 5de5923..1711fcd 100644
  	tools []map[string]interface{}, toolChoice interface{},
  	onDelta, onReasoning func(string), options ...conversationOptions) (string, []ToolCall, *StreamResult, error) {
  	messages = normalizeConversationMessages(messages)
-@@ -695,7 +723,7 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
+@@ -695,7 +730,7 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
  				}
  			}
  		}
@@ -2113,7 +2156,7 @@ index 5de5923..1711fcd 100644
  		// 新会话的号取不到 XSRF（convXSRF 里已记过失败）：排除它，换下一个号。
  		var unusable *convAccountUnusableError
  		if fresh && errors.As(err, &unusable) && unusable.AccountID > 0 {
-@@ -715,24 +743,26 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
+@@ -715,24 +750,26 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
  	}
  	text := extractResponseText(res.Raw)
  	var toolCalls []ToolCall
@@ -2145,7 +2188,7 @@ index 5de5923..1711fcd 100644
  			if len(retryRes.Artifacts) > 0 {
  				retryText = appendArtifactMarkdown(retryText, retryRes.Artifacts)
  			}
-@@ -742,18 +772,18 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
+@@ -742,18 +779,18 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
  					retryRes.EmittedReasoning = res.EmittedReasoning
  				}
  				retryRes.TotalMs += res.TotalMs
@@ -2536,10 +2579,28 @@ index e547380..84c2a28 100644
  
  // 跳登录页且 cookie 里没 OSID 要点名缺 OSID；有 OSID、或跳的是 /sorry，都不能误报。
 diff --git a/internal/app/cookie_pool.go b/internal/app/cookie_pool.go
-index 7bfb92c..cffbf0c 100644
+index 7bfb92c..2e34b81 100644
 --- a/internal/app/cookie_pool.go
 +++ b/internal/app/cookie_pool.go
-@@ -747,25 +747,41 @@ func checkAccountCookie(a CookieAccount) CookieCheck {
+@@ -201,10 +201,17 @@ func accountDelete(id int64) error {
+ }
+ 
+ // accountSetStatus 改状态（enabled / disabled）。
++//
++// 重新启用时清掉 fail_count 和 last_error：自动停用留下的计数如果还在，
++// 下一次偶发鉴权失败会立刻再次停用，面板上刚打开的号马上又变红。
+ func accountSetStatus(id int64, status string) error {
+ 	if status != "enabled" && status != "disabled" {
+ 		return fmt.Errorf("非法状态 %q", status)
+ 	}
++	if status == "enabled" {
++		_, err := getDB().Exec(`UPDATE accounts SET status=?, fail_count=0, last_error='' WHERE id=?`, status, id)
++		return err
++	}
+ 	_, err := getDB().Exec(`UPDATE accounts SET status=? WHERE id=?`, status, id)
+ 	return err
+ }
+@@ -747,25 +754,41 @@ func checkAccountCookie(a CookieAccount) CookieCheck {
  		name = "直连"
  	}
  
@@ -2588,7 +2649,7 @@ index 7bfb92c..cffbf0c 100644
  	detail := "登录态有效"
  	if extractSAPISID(a.Cookie) == "" {
  		detail += "，但缺 SAPISID（算不出授权头，部分接口会被当匿名）"
-@@ -784,6 +800,8 @@ func explainCookieFailure(err error) string {
+@@ -784,6 +807,8 @@ func explainCookieFailure(err error) string {
  		return "出口被上游限流，换个代理再试（不是 cookie 的问题）"
  	case strings.Contains(msg, "缺 OSID"):
  		return "cookie 缺 OSID：gemini.google.com 现在要求这一项，请在 gemini.google.com 页面重新导出"
@@ -2597,8 +2658,113 @@ index 7bfb92c..cffbf0c 100644
  	case strings.Contains(msg, "HTTP 302"):
  		return "cookie 无效：被重定向到登录页"
  	default:
-@@ -937,13 +955,9 @@ func loginRedirectWhileAlive(id int64, err error) bool {
- 	return sessionProvenAlive(id)
+@@ -854,6 +879,66 @@ func mergeSetCookie(cookie string, setCookie []string) string {
+ 	return strings.Join(parts, "; ")
+ }
+ 
++// accountCookieMu 串行化账号 cookie 的读改写。对话 Set-Cookie 和后台轮转会并发
++// 刷新不同的键：各自拿请求开始时的快照整串写回，就会把对方刚写下的
++// SIDCC 或 __Secure-1PSIDTS 盖掉。
++var accountCookieMu sync.Mutex
++
++// cookieChangedPairs 找出 next 相对 old 改过或新增的键。轮转写回时只把这些键
++// 补到库里当前那份 cookie 上，避免用过期快照覆盖并发更新。
++func cookieChangedPairs(old, next string) []string {
++	prev := map[string]string{}
++	for _, kv := range splitCookiePairs(old) {
++		prev[kv[0]] = kv[1]
++	}
++	var changed []string
++	for _, kv := range splitCookiePairs(next) {
++		if prev[kv[0]] != kv[1] {
++			changed = append(changed, kv[0]+"="+kv[1])
++		}
++	}
++	return changed
++}
++
++func readAccountCookie(id int64) (string, bool) {
++	var cur string
++	if err := getDB().QueryRow(`SELECT cookie FROM accounts WHERE id=?`, id).Scan(&cur); err != nil {
++		return "", false
++	}
++	return cur, true
++}
++
++func writeAccountCookieLocked(id int64, cookie string) {
++	_, _ = getDB().Exec(`UPDATE accounts SET cookie=? WHERE id=?`, cookie, id)
++}
++
++// persistAccountSetCookie 把响应里的 Set-Cookie 合并进库里**当前**那份 cookie。
++// 返回合并后的串，调用方拿它更新自己手上的 cookie；账号不存在时返回空串。
++func persistAccountSetCookie(id int64, setCookie []string) string {
++	if id <= 0 {
++		return ""
++	}
++	accountCookieMu.Lock()
++	defer accountCookieMu.Unlock()
++	cur, ok := readAccountCookie(id)
++	if !ok {
++		return ""
++	}
++	if len(setCookie) == 0 {
++		return cur
++	}
++	merged := mergeSetCookie(cur, setCookie)
++	if merged == cur {
++		return cur
++	}
++	if got, want := cookieIdentity(merged), cookieIdentity(cur); got != want {
++		logf("[cookie] 账号 #%d 的刷新结果身份对不上，已丢弃不写回", id)
++		return cur
++	}
++	writeAccountCookieLocked(id, merged)
++	return merged
++}
++
+ // cookieIdentity 取能代表"这是哪个账号"的那几项。
+ //
+ // SAPISID 用来算授权头、__Secure-1PSID 是会话主键，两者都不随刷新变化（2 小时
+@@ -882,14 +967,15 @@ func updateAccountCookie(id int64, cookie string) {
+ 	if id <= 0 || cookie == "" {
+ 		return
+ 	}
+-	var cur string
+-	if err := getDB().QueryRow(`SELECT cookie FROM accounts WHERE id=?`, id).Scan(&cur); err == nil {
++	accountCookieMu.Lock()
++	defer accountCookieMu.Unlock()
++	if cur, ok := readAccountCookie(id); ok {
+ 		if got, want := cookieIdentity(cookie), cookieIdentity(cur); got != want {
+ 			logf("[cookie] 账号 #%d 的刷新结果身份对不上，已丢弃不写回", id)
+ 			return
+ 		}
+ 	}
+-	_, _ = getDB().Exec(`UPDATE accounts SET cookie=? WHERE id=?`, cookie, id)
++	writeAccountCookieLocked(id, cookie)
+ }
+ 
+ // markXSRFFailure 记一次取 XSRF（抓 /app）失败：是 cookie 的错才累加失败计数，
+@@ -901,8 +987,8 @@ func markXSRFFailure(id int64, err error) {
+ 		return // 同一次抓取的失败由去抓的那个请求记，见 sharedXSRFError
+ 	}
+ 	if loginRedirectWhileAlive(id, err) {
+-		logf("[cookie] 账号 #%d 抓 /app 跳到登录页，但 %s 内哨兵刚换发过 1PSIDTS，会话还活着，不计失败",
+-			id, sessionAliveWindow)
++		logf("[cookie] 账号 #%d 抓 /app 跳到登录页，但会话仍视为活着（刚换发过 1PSIDTS，或还在启动/唤醒后的保活空窗），不计失败",
++			id)
+ 		return
+ 	}
+ 	if xsrfErrBlamesCookie(err) {
+@@ -934,16 +1020,16 @@ func loginRedirectWhileAlive(id int64, err error) bool {
+ 	if se.Status < 300 || se.Status >= 400 || !strings.HasPrefix(se.Location, "accounts.google.com") {
+ 		return false
+ 	}
+-	return sessionProvenAlive(id)
++	// 重启或休眠醒来后 psidtsOKAt 是空的，第一次保活还要等 firstRotateDelay。
++	// 这段空窗里带着 OSID 的登录页跳转不能当成死号，否则还没轮到换发就会被停用。
++	// 空窗只持续到这一轮保活跑完，或距上一轮已经超过 sessionAliveWindow；
++	// 不额外向 Google 发请求。
++	return sessionProvenAlive(id) || sessionProofGap()
  }
  
 -// xsrfErrBlamesCookie 判断取 XSRF（抓 /app）失败是不是 cookie 的错。
@@ -2614,7 +2780,7 @@ index 7bfb92c..cffbf0c 100644
  	if err == nil {
  		return false
  	}
-@@ -954,13 +968,39 @@ func xsrfErrBlamesCookie(err error) bool {
+@@ -954,13 +1040,72 @@ func xsrfErrBlamesCookie(err error) bool {
  	if !errors.As(err, &se) {
  		return false
  	}
@@ -2650,18 +2816,451 @@ index 7bfb92c..cffbf0c 100644
 +
 +// storeRotatedCookie 把保活换到的 cookie 写回账号。
 +//
-+// 身份对不上时 updateAccountCookie 会丢掉这次写入。这里不碰 XSRF 缓存：
++// 身份对不上时丢掉这次写入。这里不碰 XSRF 缓存：
 +// 保活只换 SIDCC / *PSIDTS，缓存键是 SAPISID + __Secure-1PSID。
++//
++// 库里当前值仍等于轮转开始时的快照时，整串写回即可。若对话已经改过 SIDCC
++// 等其它键，只把这次轮转真正改动的键补上去，避免把刚刷新的 SIDCC 盖回旧值。
 +func storeRotatedCookie(id int64, old, cookie string) {
 +	if id <= 0 || cookie == "" || cookie == old {
 +		return
 +	}
-+	updateAccountCookie(id, cookie)
++	accountCookieMu.Lock()
++	defer accountCookieMu.Unlock()
++	cur, ok := readAccountCookie(id)
++	if !ok {
++		return
++	}
++	next := cookie
++	if cur != old {
++		changed := cookieChangedPairs(old, cookie)
++		kept := changed[:0]
++		for _, pair := range changed {
++			name := strings.SplitN(pair, "=", 2)[0]
++			// 这个键在轮转开始后已经被对话改过：留下库里的新值，避免用快照上的旧刷新盖回去。
++			if cookieValue(cur, name) != cookieValue(old, name) {
++				continue
++			}
++			kept = append(kept, pair)
++		}
++		if len(kept) == 0 {
++			return
++		}
++		next = mergeSetCookie(cur, kept)
++	}
++	if got, want := cookieIdentity(next), cookieIdentity(cur); got != want {
++		logf("[cookie] 账号 #%d 的刷新结果身份对不上，已丢弃不写回", id)
++		return
++	}
++	if next == cur {
++		return
++	}
++	writeAccountCookieLocked(id, next)
  }
  
  // xsrfErrBlamesExit 判断取 XSRF（抓 /app）失败要不要记到出口头上（recordProxyResult）。
+@@ -1063,9 +1208,12 @@ func accountSync(label string, authuser int, cookie string) (accountSyncResult,
+ 	if reenable {
+ 		status = "enabled"
+ 	}
+-	if _, err := getDB().Exec(
++	accountCookieMu.Lock()
++	_, err := getDB().Exec(
+ 		`UPDATE accounts SET cookie=?, fail_count=0, last_error='', status=? WHERE id=?`,
+-		c, status, hit.ID); err != nil {
++		c, status, hit.ID)
++	accountCookieMu.Unlock()
++	if err != nil {
+ 		return accountSyncResult{}, err
+ 	}
+ 	if reenable {
+diff --git a/internal/app/cookie_session_test.go b/internal/app/cookie_session_test.go
+new file mode 100644
+index 0000000..0e9c136
+--- /dev/null
++++ b/internal/app/cookie_session_test.go
+@@ -0,0 +1,379 @@
++package app
++
++import (
++	"context"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++func cookieSessionAccount(t *testing.T, label, cookie string) int64 {
++	t.Helper()
++	id, err := accountAdd(label, cookie, "")
++	if err != nil {
++		t.Fatalf("插账号失败: %v", err)
++	}
++	t.Cleanup(func() {
++		_ = accountDelete(id)
++		forgetSessionProof(id)
++		invalidateXSRF(cookie)
++	})
++	return id
++}
++
++func TestConcurrentChatAndRotateCookieMerge(t *testing.T) {
++	orig := "SAPISID=race; __Secure-1PSID=racepsid; SIDCC=oldcc; __Secure-1PSIDTS=oldts; OSID=o"
++	id := cookieSessionAccount(t, "cookie-race", orig)
++
++	var wg sync.WaitGroup
++	for i := 0; i < 80; i++ {
++		wg.Add(2)
++		go func() {
++			defer wg.Done()
++			persistAccountSetCookie(id, []string{"SIDCC=chatcc; Path=/"})
++		}()
++		go func() {
++			defer wg.Done()
++			rotated := mergeSetCookie(orig, []string{"__Secure-1PSIDTS=newts; Path=/"})
++			storeRotatedCookie(id, orig, rotated)
++		}()
++	}
++	wg.Wait()
++
++	got := accountByID(id).Cookie
++	if cookieValue(got, "SIDCC") != "chatcc" {
++		t.Fatalf("并发后 SIDCC 被盖掉: %s", got)
++	}
++	if cookieValue(got, "__Secure-1PSIDTS") != "newts" {
++		t.Fatalf("并发后 __Secure-1PSIDTS 被盖掉: %s", got)
++	}
++	if cookieValue(got, "SAPISID") != "race" || cookieValue(got, "__Secure-1PSID") != "racepsid" {
++		t.Fatalf("身份 cookie 被改了: %s", got)
++	}
++}
++
++func TestChatSetCookieDoesNotClobberRotatedPSIDTS(t *testing.T) {
++	orig := "SAPISID=chat; __Secure-1PSID=chatpsid; SIDCC=oldcc; __Secure-1PSIDTS=oldts; OSID=o"
++	id := cookieSessionAccount(t, "chat-merge", orig)
++
++	rotated := mergeSetCookie(orig, []string{"__Secure-1PSIDTS=freshts; Path=/"})
++	storeRotatedCookie(id, orig, rotated)
++
++	// 对话请求开始时拿到的是旧快照；写回时必须合并到库里当前值，不能把刚换发的票盖回去。
++	staleMerged := mergeSetCookie(orig, []string{"SIDCC=chatcc; Path=/"})
++	if cookieValue(staleMerged, "__Secure-1PSIDTS") != "oldts" {
++		t.Fatal("测试前提：旧快照合并后仍带着过期 1PSIDTS")
++	}
++	stored := persistAccountSetCookie(id, []string{"SIDCC=chatcc; Path=/"})
++	if cookieValue(stored, "SIDCC") != "chatcc" || cookieValue(stored, "__Secure-1PSIDTS") != "freshts" {
++		t.Fatalf("对话写回应保留轮转后的 1PSIDTS, got %s", stored)
++	}
++	if got := accountByID(id).Cookie; cookieValue(got, "__Secure-1PSIDTS") != "freshts" || cookieValue(got, "SIDCC") != "chatcc" {
++		t.Fatalf("落库 cookie 不对: %s", got)
++	}
++}
++
++func TestRotateDoesNotClobberChatSIDCC(t *testing.T) {
++	orig := "SAPISID=rot; __Secure-1PSID=rotpsid; SIDCC=oldcc; __Secure-1PSIDTS=oldts; OSID=o"
++	id := cookieSessionAccount(t, "rotate-merge", orig)
++
++	persistAccountSetCookie(id, []string{"SIDCC=chatcc; Path=/"})
++	rotated := mergeSetCookie(orig, []string{"__Secure-1PSIDTS=freshts; Path=/"})
++	storeRotatedCookie(id, orig, rotated)
++
++	got := accountByID(id).Cookie
++	if cookieValue(got, "SIDCC") != "chatcc" {
++		t.Fatalf("轮转写回盖掉了对话刷新的 SIDCC: %s", got)
++	}
++	if cookieValue(got, "__Secure-1PSIDTS") != "freshts" {
++		t.Fatalf("轮转后的 1PSIDTS 没写进去: %s", got)
++	}
++}
++
++func TestRotateDoesNotOverwriteConcurrentSIDCC(t *testing.T) {
++	orig := "SAPISID=sid; __Secure-1PSID=sidpsid; SIDCC=oldcc; __Secure-1PSIDTS=oldts; OSID=o"
++	id := cookieSessionAccount(t, "sidcc-cas", orig)
++
++	persistAccountSetCookie(id, []string{"SIDCC=chatcc; Path=/"})
++	// 轮转快照仍是旧 SIDCC，并且 SIDCC 保活也带回了自己的新值。
++	rotated := mergeSetCookie(orig, []string{
++		"SIDCC=rotatecc; Path=/",
++		"__Secure-1PSIDTS=freshts; Path=/",
++	})
++	storeRotatedCookie(id, orig, rotated)
++
++	got := accountByID(id).Cookie
++	if cookieValue(got, "SIDCC") != "chatcc" {
++		t.Fatalf("轮转不该用快照上的 SIDCC 盖掉对话刚写下的值: %s", got)
++	}
++	if cookieValue(got, "__Secure-1PSIDTS") != "freshts" {
++		t.Fatalf("轮转后的 1PSIDTS 仍应写进去: %s", got)
++	}
++}
++
++func TestAccountSetStatusResetsFailCount(t *testing.T) {
++	id := cookieSessionAccount(t, "reenable", "SAPISID=re; __Secure-1PSID=repsid; OSID=o")
++	markCookieByStatus(id, 401, "no SNlM0e")
++	markCookieByStatus(id, 401, "no SNlM0e")
++	if err := accountSetStatus(id, "disabled"); err != nil {
++		t.Fatal(err)
++	}
++	if a := accountByID(id); a == nil || a.FailCount != 2 || a.Status != "disabled" {
++		t.Fatalf("停用前应留下失败计数, got %+v", a)
++	}
++	if err := accountSetStatus(id, "enabled"); err != nil {
++		t.Fatal(err)
++	}
++	a := accountByID(id)
++	if a == nil || a.Status != "enabled" || a.FailCount != 0 || a.LastError != "" {
++		t.Fatalf("重新启用应清零 fail_count, got %+v", a)
++	}
++	markCookieByStatus(id, 401, "hiccup")
++	if a := accountByID(id); a == nil || a.Status != "enabled" || a.FailCount != 1 {
++		t.Fatalf("清零后一次失败不该立刻停用, got %+v", a)
++	}
++}
++
++func TestColdStartLoginRedirectNotCounted(t *testing.T) {
++	resetSessionProofGapForTest()
++	t.Cleanup(noteRotateLoopCompleted)
++
++	const cookie = "SID=a; OSID=o; SAPISID=cold; __Secure-1PSID=coldpsid"
++	id := cookieSessionAccount(t, "cold-start", cookie)
++	redirect := appPageError(302, "https://accounts.google.com/ServiceLogin?osid=1", cookie)
++
++	if sessionProvenAlive(id) {
++		t.Fatal("冷启动不应已有换发证明")
++	}
++	if !loginRedirectWhileAlive(id, redirect) {
++		t.Fatal("冷启动空窗里带 OSID 的登录页跳转应豁免")
++	}
++	for i := 0; i < maxCookieAuthFailures+1; i++ {
++		markXSRFFailure(id, redirect)
++	}
++	if a := accountByID(id); a == nil || a.Status != "enabled" || a.FailCount != 0 {
++		t.Fatalf("冷启动空窗里跳登录页不该停用, got %+v", a)
++	}
++
++	noteRotateLoopCompleted()
++	if loginRedirectWhileAlive(id, redirect) {
++		t.Fatal("保活跑完且没有换发证明后，302 不能再豁免")
++	}
++	for i := 0; i < maxCookieAuthFailures; i++ {
++		markXSRFFailure(id, redirect)
++	}
++	if a := accountByID(id); a == nil || a.Status != "disabled" {
++		t.Fatalf("空窗结束后没有证明的 302 应照旧停用, got %+v", a)
++	}
++}
++
++func TestWakeWindowLoginRedirectNotCounted(t *testing.T) {
++	noteRotateLoopCompleted()
++	t.Cleanup(noteRotateLoopCompleted)
++
++	rotateLoopMu.Lock()
++	rotateLoopDoneAt = time.Now().Add(-sessionAliveWindow - time.Second)
++	rotateLoopMu.Unlock()
++
++	const cookie = "SID=a; OSID=o; SAPISID=wake; __Secure-1PSID=wakepsid"
++	id := cookieSessionAccount(t, "wake-gap", cookie)
++	redirect := appPageError(302, "https://accounts.google.com/ServiceLogin", cookie)
++	if !sessionProofGap() {
++		t.Fatal("上一轮保活早于证明窗口时应进入唤醒空窗")
++	}
++	markXSRFFailure(id, redirect)
++	if a := accountByID(id); a == nil || a.FailCount != 0 || a.Status != "enabled" {
++		t.Fatalf("唤醒空窗里跳登录页不该计数, got %+v", a)
++	}
++}
++
++func TestRecoverXSRFHonorsLoginRedirectWhileAlive(t *testing.T) {
++	savedCfg := cfg
++	savedRT := rtCfg()
++	cfg.RetryAttempts = 1
++	cfg.RetryDelaySec = 0
++	cfg.GeminiBLAuto = false
++	cfg.WebChannel = false
++	cfg.AnonFirst = false
++	cfg.FallbackDirect = false
++	initRuntimeConfig()
++	oldTrip := geminiRoundTrip
++	oldFetch := fetchAppTokensFn
++	t.Cleanup(func() {
++		cfg = savedCfg
++		rtMu.Lock()
++		rtVal = savedRT
++		rtMu.Unlock()
++		geminiRoundTrip = oldTrip
++		fetchAppTokensFn = oldFetch
++	})
++
++	cookie := "SAPISID=recover-alive; __Secure-1PSID=recoverpsid; OSID=o"
++	id := cookieSessionAccount(t, "recover-alive", cookie)
++	note1PSIDTSProof(id, []string{"__Secure-1PSIDTS"}, nil)
++	xsrfMu.Lock()
++	xsrfCache[xsrfKey(cookie, 0)] = xsrfEntry{token: "live-token", fetched: time.Now()}
++	xsrfMu.Unlock()
++
++	geminiRoundTrip = func(ctx context.Context, endpoint, body string, headers map[string]string, proxyURL string, onLine func(string) error, stop *atomic.Bool) (int, []byte, int64, []string, error) {
++		invalidateXSRF(cookie)
++		return 400, []byte(`{"xsrf":"expired"}`), 1, nil, nil
++	}
++	fetchAppTokensFn = func(string, int, string) (xsrfEntry, error) {
++		return xsrfEntry{}, appPageError(302, "https://accounts.google.com/ServiceLogin", cookie)
++	}
++
++	_, err := streamGenerateOnce(context.Background(), "hi", promptCtx{Latest: "hi"}, ModelConfig{Mode: 1, PinAccountID: id}, nil, nil, nil, nil, nil)
++	if err == nil {
++		t.Fatal("recoverXSRF 失败后请求应报错")
++	}
++	if a := accountByID(id); a == nil || a.FailCount != 0 || a.Status != "enabled" {
++		t.Fatalf("会话仍活着时 recoverXSRF 的登录页跳转不该计数, got %+v err=%v", a, err)
++	}
++
++	forgetSessionProof(id)
++	noteRotateLoopCompleted()
++	xsrfMu.Lock()
++	xsrfCache[xsrfKey(cookie, 0)] = xsrfEntry{token: "live-token", fetched: time.Now()}
++	xsrfMu.Unlock()
++	_, err = streamGenerateOnce(context.Background(), "hi", promptCtx{Latest: "hi"}, ModelConfig{Mode: 1, PinAccountID: id}, nil, nil, nil, nil, nil)
++	if err == nil {
++		t.Fatal("没有存活证明时请求仍应失败")
++	}
++	if a := accountByID(id); a == nil || a.FailCount == 0 {
++		t.Fatalf("没有存活证明时 recoverXSRF 的登录页跳转应计数, got %+v err=%v", a, err)
++	}
++}
++
++func TestMultiTurnPersistsSetCookieAtomically(t *testing.T) {
++	savedRT := rtCfg()
++	rtMu.Lock()
++	rtVal.RetryAttempts = 1
++	rtVal.RetryDelaySec = 0
++	rtVal.GeminiBLAuto = false
++	rtVal.FallbackDirect = false
++	rtMu.Unlock()
++	oldTrip := geminiRoundTrip
++	oldTier := fetchTierFn
++	t.Cleanup(func() {
++		rtMu.Lock()
++		rtVal = savedRT
++		rtMu.Unlock()
++		geminiRoundTrip = oldTrip
++		fetchTierFn = oldTier
++	})
++	fetchTierFn = func(string, string, string, string, int) (int, error) { return 1, nil }
++
++	orig := "SAPISID=conv; __Secure-1PSID=convpsid; SIDCC=oldcc; __Secure-1PSIDTS=keepts; OSID=o"
++	id := cookieSessionAccount(t, "conv-cookie", orig)
++	xsrfMu.Lock()
++	xsrfCache[xsrfKey(orig, 0)] = xsrfEntry{token: "conv-token", fetched: time.Now()}
++	xsrfMu.Unlock()
++
++	geminiRoundTrip = func(ctx context.Context, endpoint, body string, headers map[string]string, proxyURL string, onLine func(string) error, stop *atomic.Bool) (int, []byte, int64, []string, error) {
++		return 200, []byte(okRaw), 1, []string{"SIDCC=convcc; Path=/"}, nil
++	}
++
++	_, err := streamGenerateConv(context.Background(), "hi", ModelConfig{Mode: 1, HexID: hexFlash36}, &convState{
++		cookie: orig, sapisid: "conv", isLogin: true, accountID: id, authuser: 0,
++	}, nil, nil)
++	if err != nil {
++		t.Fatalf("多轮请求失败: %v", err)
++	}
++	got := accountByID(id).Cookie
++	if cookieValue(got, "SIDCC") != "convcc" {
++		t.Fatalf("多轮 Set-Cookie 没有写回账号: %s", got)
++	}
++	if cookieValue(got, "__Secure-1PSIDTS") != "keepts" {
++		t.Fatalf("多轮写回丢掉了 1PSIDTS: %s", got)
++	}
++}
++
++func TestMultiTurnSetCookieDoesNotClobberRotation(t *testing.T) {
++	orig := "SAPISID=conv2; __Secure-1PSID=conv2psid; SIDCC=oldcc; __Secure-1PSIDTS=oldts; OSID=o"
++	id := cookieSessionAccount(t, "conv-race", orig)
++
++	var wg sync.WaitGroup
++	wg.Add(2)
++	go func() {
++		defer wg.Done()
++		persistAccountSetCookie(id, []string{"SIDCC=convcc; Path=/"})
++	}()
++	go func() {
++		defer wg.Done()
++		rotated := mergeSetCookie(orig, []string{"__Secure-1PSIDTS=newts; Path=/"})
++		storeRotatedCookie(id, orig, rotated)
++	}()
++	wg.Wait()
++
++	got := accountByID(id).Cookie
++	if cookieValue(got, "SIDCC") != "convcc" || cookieValue(got, "__Secure-1PSIDTS") != "newts" {
++		t.Fatalf("多轮合并与轮转互相覆盖: %s", got)
++	}
++}
++
++func TestRotateMissingBoundProxyDoesNotFallBackDirect(t *testing.T) {
++	up := &fakeRotateUpstream{sentinelStatus: 200}
++	var sawDirect atomic.Bool
++	old := rotateTransport
++	rotateTransport = func(method, url string, headers map[string]string, body []byte, proxyURL string) (int, []string, []byte, error) {
++		if proxyURL == "" {
++			sawDirect.Store(true)
++		}
++		return up.do(method, url, headers, body, proxyURL)
++	}
++	t.Cleanup(func() { rotateTransport = old })
++
++	proxyID, err := proxyCreate("rotate-bound", "http://127.0.0.1:18991", 1)
++	if err != nil {
++		t.Fatal(err)
++	}
++	a := addRotateTestAccount(t, "SAPISID=bound; __Secure-1PSID=boundpsid; __Secure-1PSIDTS=oldts; SIDCC=oldcc")
++	bindAccountProxy(a.ID, proxyID)
++	if err := proxyDelete(proxyID); err != nil {
++		t.Fatal(err)
++	}
++	fresh := accountByID(a.ID)
++	if fresh == nil || fresh.ProxyID != proxyID {
++		t.Fatalf("删除代理后账号仍应保留原绑定, got %+v", fresh)
++	}
++
++	_, _, err = rotateAccount(*fresh)
++	if err == nil || !strings.Contains(err.Error(), "不改走直连") {
++		t.Fatalf("绑定代理已删除时应失败且不直连, err=%v", err)
++	}
++	if sawDirect.Load() {
++		t.Fatal("绑定代理缺失时保活走了直连")
++	}
++	if c := accountByID(a.ID).Cookie; !strings.Contains(c, "__Secure-1PSIDTS=oldts") {
++		t.Fatalf("失败的保活不该改 cookie: %s", c)
++	}
++}
++
++func TestRotateUsesBoundProxyURL(t *testing.T) {
++	var gotURL atomic.Value
++	gotURL.Store("")
++	old := rotateTransport
++	rotateTransport = func(method, url string, headers map[string]string, body []byte, proxyURL string) (int, []string, []byte, error) {
++		gotURL.Store(proxyURL)
++		return 200, []string{"__Secure-1PSIDTS=newts; Path=/"}, []byte(")]}'\n"), nil
++	}
++	t.Cleanup(func() { rotateTransport = old })
++
++	proxyID, err := proxyCreate("rotate-live", "http://127.0.0.1:18992", 1)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = proxyDelete(proxyID) })
++	a := addRotateTestAccount(t, "SAPISID=live; __Secure-1PSID=livepsid; __Secure-1PSIDTS=oldts")
++	bindAccountProxy(a.ID, proxyID)
++	fresh := accountByID(a.ID)
++	if _, _, err := rotateAccount(*fresh); err != nil {
++		t.Fatalf("绑着还在的代理时保活不该失败: %v", err)
++	}
++	if gotURL.Load().(string) != "http://127.0.0.1:18992" {
++		t.Fatalf("保活应走绑定代理, got %q", gotURL.Load())
++	}
++}
 diff --git a/internal/app/gemini.go b/internal/app/gemini.go
-index c0edbc5..5a16cca 100644
+index c0edbc5..7de05ef 100644
 --- a/internal/app/gemini.go
 +++ b/internal/app/gemini.go
 @@ -15,6 +15,7 @@ import (
@@ -2863,7 +3462,7 @@ index c0edbc5..5a16cca 100644
  		var statusCode int
  		var raw []byte
  		var ttfb int64
-@@ -1074,9 +1077,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
+@@ -1074,16 +1077,20 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
  		var err error
  		if useWC {
  			wcReq.Cookie = cookieStr
@@ -2874,16 +3473,21 @@ index c0edbc5..5a16cca 100644
 +			statusCode, raw, ttfb, setCookie, err = geminiRoundTrip(ctx, endpoint, body, geminiHeaders, proxyURL, lh.cb, &lh.stop)
  		}
  		if len(setCookie) > 0 && cookieID > 0 {
- 			if merged := mergeSetCookie(cookieStr, setCookie); merged != cookieStr {
-@@ -1084,6 +1087,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
- 				updateAccountCookie(cookieID, merged)
+-			if merged := mergeSetCookie(cookieStr, setCookie); merged != cookieStr {
++			if stored := persistAccountSetCookie(cookieID, setCookie); stored != "" {
++				cookieStr = stored
++				geminiHeaders["Cookie"] = cookieStr
++			} else if merged := mergeSetCookie(cookieStr, setCookie); merged != cookieStr {
+ 				cookieStr = merged
+-				updateAccountCookie(cookieID, merged)
++				geminiHeaders["Cookie"] = cookieStr
  			}
  		}
 +		err, identityStop := absorbArgonIdentity(err, mc, cookieID, strictCheck != nil)
  		// 降级不是出口或 cookie 的错，也不该重试：同一个号再发一次还是降级。
  		var mde *ModelDowngradedError
  		if errors.As(err, &mde) {
-@@ -1095,14 +1099,15 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
+@@ -1095,14 +1102,15 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
  			return res, err
  		}
  		if err != nil {
@@ -2904,7 +3508,7 @@ index c0edbc5..5a16cca 100644
  				break
  			}
  			if !retryAfterTimeout(err) {
-@@ -1111,17 +1116,21 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
+@@ -1111,17 +1119,21 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
  			}
  			if attempt < rtCfg().RetryAttempts-1 {
  				logf("retry %d/%d: %v", attempt+1, rtCfg().RetryAttempts, err)
@@ -2930,16 +3534,17 @@ index c0edbc5..5a16cca 100644
  					xsrfToken = tok
  					body = buildBody(tok)
  					geminiHeaders = buildGeminiHeaders(cookieStr, sapisid, mc.HexID)
-@@ -1130,6 +1139,8 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
+@@ -1130,6 +1142,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
  					geminiHeaders["x-goog-ext-525005358-jspb"] = sessionHeader
  					attempt--
  					continue
-+				} else if xsrfErrBlamesCookie(e) {
-+					markCookieByStatus(cookieID, 401, e.Error())
++				} else {
++					// 跟取 XSRF 失败同一条路：登录页跳转在会话仍视为活着时不计失败。
++					markXSRFFailure(cookieID, e)
  				}
  			}
  			lastErr = fmt.Errorf("upstream HTTP %d: %s", statusCode, truncate(string(raw), 200))
-@@ -1141,7 +1152,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
+@@ -1141,7 +1156,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
  				break
  			}
  			if attempt < rtCfg().RetryAttempts-1 {
@@ -2950,7 +3555,7 @@ index c0edbc5..5a16cca 100644
  			}
  			continue
  		}
-@@ -1180,7 +1193,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
+@@ -1180,7 +1197,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
  			}
  			if attempt < rtCfg().RetryAttempts-1 {
  				logf("retry %d/%d: 空响应（无内容帧，%d 字节）", attempt+1, rtCfg().RetryAttempts, len(raw))
@@ -2961,7 +3566,7 @@ index c0edbc5..5a16cca 100644
  			}
  			continue
  		}
-@@ -1192,7 +1207,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
+@@ -1192,7 +1211,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
  			}
  			if attempt < rtCfg().RetryAttempts-1 {
  				logf("retry %d/%d: %v", attempt+1, rtCfg().RetryAttempts, lastErr)
@@ -2972,7 +3577,7 @@ index c0edbc5..5a16cca 100644
  			}
  			continue
  		}
-@@ -1200,6 +1217,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
+@@ -1200,6 +1221,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
  			recordProxyResult(picked.ID, true, "")
  		}
  		markCookieByStatus(cookieID, 200, "")
@@ -2980,7 +3585,7 @@ index c0edbc5..5a16cca 100644
  		result := &StreamResult{
  			Emitted:          tracker.emitted,
  			EmittedReasoning: rtracker.emitted,
-@@ -1268,6 +1286,82 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
+@@ -1268,6 +1290,82 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
  	return attrib(lastErr)
  }
  
@@ -3063,7 +3668,7 @@ index c0edbc5..5a16cca 100644
  // upstreamModelRe 匹配响应帧里服务端自报的模型显示名（帧的 [42] 位）。
  // 形如 ...,"fbb127bbb056c959",null,null,"3.6 Flash",true,...
  var upstreamModelRe = regexp.MustCompile(`\\"[0-9a-f]{16}\\",null,null,\\"([^"\\]{1,40})\\"`)
-@@ -1348,11 +1442,140 @@ func setAuthUserHeaders(h map[string]string, authuser int) {
+@@ -1348,11 +1446,140 @@ func setAuthUserHeaders(h map[string]string, authuser int) {
  // 实测号活一两小时就失效 —— 所以这些必须收下来并写回账号。
  func doGeminiRequest(endpoint, body string, headers map[string]string, proxyURL string,
  	onLine func(string) error) (int, []byte, int64, []string, error) {
@@ -3205,7 +3810,7 @@ index c0edbc5..5a16cca 100644
  		if err != nil {
  			return 0, nil, 0, nil, err
  		}
-@@ -1360,21 +1583,21 @@ func doGeminiRequest(endpoint, body string, headers map[string]string, proxyURL
+@@ -1360,21 +1587,21 @@ func doGeminiRequest(endpoint, body string, headers map[string]string, proxyURL
  		for k, v := range headers {
  			req.Header.Set(k, v)
  		}
@@ -3232,7 +3837,7 @@ index c0edbc5..5a16cca 100644
  	if err != nil {
  		return 0, nil, 0, nil, err
  	}
-@@ -1382,15 +1605,15 @@ func doGeminiRequest(endpoint, body string, headers map[string]string, proxyURL
+@@ -1382,15 +1609,15 @@ func doGeminiRequest(endpoint, body string, headers map[string]string, proxyURL
  	for k, v := range headers {
  		req.Header.Set(k, v)
  	}
@@ -3252,7 +3857,7 @@ index c0edbc5..5a16cca 100644
  	}
  	return resp.StatusCode, raw, ttfb, resp.Header.Values("Set-Cookie"), nil
  }
-@@ -1768,7 +1991,8 @@ func extractResponseText(raw string) string {
+@@ -1768,7 +1995,8 @@ func extractResponseText(raw string) string {
  				// 整条回复都是代码执行产物（问数学/算式时模型直接跑代码），清洗后被剥空。
  				// 别返回空——那样 callGemini 会当"无内容帧"报 502，用户看到的是调用失败。
  				// 回退：只把 ?code_reference/stdout 标记去掉、保留代码和结果，当普通代码块给。
@@ -3262,7 +3867,7 @@ index c0edbc5..5a16cca 100644
  			}
  			return cleaned
  		}
-@@ -1782,32 +2006,13 @@ var codeArtifactRe = regexp.MustCompile("(?s)```(?:python|javascript|text)\\?cod
+@@ -1782,32 +2010,13 @@ var codeArtifactRe = regexp.MustCompile("(?s)```(?:python|javascript|text)\\?cod
  // 用于清洗后为空时的回退：把标记降级成普通 ```python，保留代码/结果不整条清空。
  var codeMarkerRe = regexp.MustCompile("```(python|javascript|text)\\?code_(?:reference|stdout)&code_event_index=\\d+")
  
@@ -3971,7 +4576,7 @@ index 0000000..20d2e81
 +	}
 +}
 diff --git a/internal/app/main_test.go b/internal/app/main_test.go
-index a641f14..e448d0e 100644
+index a641f14..5e7211f 100644
 --- a/internal/app/main_test.go
 +++ b/internal/app/main_test.go
 @@ -1,10 +1,13 @@
@@ -3988,7 +4593,17 @@ index a641f14..e448d0e 100644
  )
  
  // TestMain 把 DB 指向临时目录再跑测试。
-@@ -34,3 +37,41 @@ func withPoolCookie(t *testing.T) {
+@@ -19,6 +22,9 @@ func TestMain(m *testing.M) {
+ 	cfg.DBPath = filepath.Join(dir, "test.db")
+ 	// markDowngraded 会异步查用量，测试里不能真去打 Google。
+ 	quotaResetFn = func(int64) (time.Time, bool) { return time.Time{}, false }
++	// 现有用例按「保活已经跑过、没有换发证明就不豁免 302」来写。冷启动空窗
++	// 由专门的测试自己打开。
++	noteRotateLoopCompleted()
+ 	code := m.Run()
+ 	_ = os.RemoveAll(dir)
+ 	os.Exit(code)
+@@ -34,3 +40,41 @@ func withPoolCookie(t *testing.T) {
  	}
  	t.Cleanup(func() { _ = accountDelete(id) })
  }
@@ -4620,10 +5235,78 @@ index fa76d12..696e808 100644
  	if !errors.As(err, &pinned) {
  		t.Fatalf("应报指定的号不可用，得到 %v", err)
 diff --git a/internal/app/rotate.go b/internal/app/rotate.go
-index bddb4ee..9395e36 100644
+index bddb4ee..fca9f3a 100644
 --- a/internal/app/rotate.go
 +++ b/internal/app/rotate.go
-@@ -122,11 +122,11 @@ func rotateAccount(a CookieAccount) (time.Duration, []string, error) {
+@@ -60,18 +60,64 @@ var (
+ 	// （401/403）就删掉。psidtsLastAt 连 401、429 也记，不能拿来当证明。只存内存，重启后
+ 	// 没有记录，按「没证明」处理。
+ 	psidtsOKAt = map[int64]time.Time{}
++
++	rotateLoopMu     sync.Mutex
++	rotateLoopDoneAt time.Time
+ )
+ 
++// noteRotateLoopCompleted 记下这一轮全池保活已经跑完。启动后、以及休眠导致
++// 上一轮早于 sessionAliveWindow 时，loginRedirectWhileAlive 用这段空窗避免
++// 在第一次换发之前把还能用的号停掉。
++func noteRotateLoopCompleted() {
++	rotateLoopMu.Lock()
++	rotateLoopDoneAt = time.Now()
++	rotateLoopMu.Unlock()
++}
++
++// sessionProofGap 表示进程刚起来，或距上一轮保活已经超过会话证明窗口。
++// 这时内存里的 psidtsOKAt 不能说明会话死了，只是还没来得及再证明一次。
++func sessionProofGap() bool {
++	rotateLoopMu.Lock()
++	defer rotateLoopMu.Unlock()
++	if rotateLoopDoneAt.IsZero() {
++		return true
++	}
++	return time.Since(rotateLoopDoneAt) >= sessionAliveWindow
++}
++
++func resetSessionProofGapForTest() {
++	rotateLoopMu.Lock()
++	rotateLoopDoneAt = time.Time{}
++	rotateLoopMu.Unlock()
++}
++
+ // 页面里形如：init('4162200486104360679', 658.0, 0.0, 0.0, 600.0)
+ // 第一个参数是这个会话的标识，最后一个是下次轮转的间隔秒数。
+ var rotateInitRe = regexp.MustCompile(`init\('([^']{4,64})'\s*,\s*([0-9.]+)\s*,[^)]*?([0-9.]+)\s*\)`)
+ 
++// rotateProxyURL 返回这个号保活该走的出口。绑了 proxy_id 但代理已经删掉时
++// 不能退回直连：会话会突然换 IP，Google 容易据此作废登录态。fallback_direct
++// 只决定对话在代理池耗尽时能不能直连，保活这条路径始终不走这个兜底。
++func rotateProxyURL(a CookieAccount) (string, error) {
++	if a.ProxyID <= 0 {
++		return "", nil
++	}
++	if url := proxyURLByID(a.ProxyID); url != "" {
++		return url, nil
++	}
++	loadProxies()
++	if url := proxyURLByID(a.ProxyID); url != "" {
++		return url, nil
++	}
++	return "", fmt.Errorf("账号 #%d 绑定的代理 #%d 不存在或已删除，保活不改走直连", a.ID, a.ProxyID)
++}
++
+ // rotateAccount 给一个账号做一次保活：先用哨兵刷 1PSIDTS；哨兵没在续这个号时再刷 SIDCC。
+ // 返回服务端建议的下次间隔，以及这一轮实际刷新的 cookie 名。
+ func rotateAccount(a CookieAccount) (time.Duration, []string, error) {
+-	proxyURL := ""
+-	if a.ProxyID > 0 {
+-		proxyURL = proxyURLByID(a.ProxyID)
++	proxyURL, err := rotateProxyURL(a)
++	if err != nil {
++		return 0, nil, err
+ 	}
+ 
+ 	cookie := a.Cookie
+@@ -122,11 +168,11 @@ func rotateAccount(a CookieAccount) (time.Duration, []string, error) {
  	}
  
  	names = uniqueKeepOrder(names)
@@ -4695,6 +5378,21 @@ index 31a232f..af4a72b 100644
  // 只有凭据被拒（401/403）才值得去打 /app 确认；网络错误、限流不触发（#106）。
  func TestRotateErrIsAuth(t *testing.T) {
  	cases := map[string]bool{
+diff --git a/internal/app/scheduler.go b/internal/app/scheduler.go
+index 82446b0..c7f71d7 100644
+--- a/internal/app/scheduler.go
++++ b/internal/app/scheduler.go
+@@ -46,7 +46,9 @@ func startScheduler() {
+ 			case <-convSweepTick.C:
+ 				convSweep()
+ 			case <-rotate.C:
+-				rotate.Reset(rotateAllAccounts())
++				next := rotateAllAccounts()
++				noteRotateLoopCompleted()
++				rotate.Reset(next)
+ 			}
+ 		}
+ 	}()
 diff --git a/internal/app/server.go b/internal/app/server.go
 index 9bb58d0..fcce89d 100644
 --- a/internal/app/server.go
