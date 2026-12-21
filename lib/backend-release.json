@@ -7,31 +7,31 @@
     "commit": "56db53eac3fb45d290db4ece3e99b3c0c4c86b1a"
   },
   "goVersion": "1.27.1",
-  "patchSha256": "87a3092763bd76406a911902a7c12c4a0d4a4b50071a69d3177ff9a2d07d1f45",
+  "patchSha256": "5af9a6ea6e7782dccbb8b4a66f130d82d346e76f6b0827878b36450279747492",
   "binaries": {
     "darwin-arm64": {
       "asset": "gemini-web2api-go_v4.37.0-magpie.2_darwin_arm64",
-      "sha256": "99ecfd0503d70a86e869e45266e1d1b68d4a9d63d22d7b9ef2819a05db8dfb2e"
+      "sha256": "bc6d461ed6aef58f79180048d7231c30ca4e0e4c625c575313b12948e7351e0e"
     },
     "darwin-x64": {
       "asset": "gemini-web2api-go_v4.37.0-magpie.2_darwin_amd64",
-      "sha256": "8ac7c6e095c70e08eeaca7bdfd851b16a742101bb5a65b5e49416adb9ebd9910"
+      "sha256": "a62bbb1f53edaa582926fc9172fff822d6e9e3ae48edf8d115f8eb2b6c01903c"
     },
     "linux-x64": {
       "asset": "gemini-web2api-go_v4.37.0-magpie.2_linux_amd64",
-      "sha256": "3f2378e6768b8b4da1024c5f19cff97348a91e607fe30cff3120b8c40e3c5bee"
+      "sha256": "082291161572d30e80e2d78d444f8263f96969a0a271ff74c06c85d9c29d4c90"
     },
     "linux-arm64": {
       "asset": "gemini-web2api-go_v4.37.0-magpie.2_linux_arm64",
-      "sha256": "c0d9f68959c8b695f9ec4a8d913cd5f484d3af3211941084a563d81cd037354f"
+      "sha256": "ccbaa61f3de398eb0b3f7a6b99a43634f57239e52a911ccf1f216687be6f447d"
     },
     "win32-x64": {
       "asset": "gemini-web2api-go_v4.37.0-magpie.2_windows_amd64.exe",
-      "sha256": "d8c26d4c5c36ab8676715002e83bd0df80040b151ee4acda1f83e1795ddbc95b"
+      "sha256": "340067920cb3aa1721e53a96eab31106d642ea38ec6ecd98ac75b1b395160a03"
     },
     "win32-arm64": {
       "asset": "gemini-web2api-go_v4.37.0-magpie.2_windows_arm64.exe",
-      "sha256": "78bc6e3aa2c06deb058d3e489bd26d8f9823519464592dfe58d7f29654e912f6"
+      "sha256": "21230359dcccf0638a03b265d1187981ac9f3ea8d3592e5231a9fad5d2c70f07"
     }
   }
 }

@@ -45,7 +45,7 @@ it('ships pinned optimized and rollback downloads for all six supported targets'
   assert.equal(release.upstream.repository, 'https://github.com/zexadev/gemini-web2api-go.git');
   const patchHash = hash(fs.readFileSync(new URL('../patches/argon.patch', import.meta.url)));
   assert.equal(release.patchSha256, patchHash);
-  assert.equal(patchHash, '87a3092763bd76406a911902a7c12c4a0d4a4b50071a69d3177ff9a2d07d1f45');
+  assert.equal(patchHash, '5af9a6ea6e7782dccbb8b4a66f130d82d346e76f6b0827878b36450279747492');
   for (const pin of Object.values(release.binaries)) {
     assert.match(pin.asset, /4\.37\.0-magpie\.2/);
     assert.match(pin.sha256, /^[a-f0-9]{64}$/);
@@ -57,6 +57,8 @@ it('ships pinned optimized and rollback downloads for all six supported targets'
     assert.match(text, new RegExp(patchHash));
     assert.match(text, /404/);
     assert.match(text, /not published yet|尚未发布/);
+    assert.match(text, /cookie-session|Set-Cookie|Cookie/);
+    assert.match(text, /prefix-less Carbon|Carbon \/ Argon|Carbon, and Argon|Neon \/ Carbon \/ Argon/);
     assert.doesNotMatch(text, /The six platform binaries are published on that tag|六个平台的二进制已随该标签发布/);
     assert.doesNotMatch(text, /c6952a2577753b0773d5967b31b9a62bb0ff7e5008943c80bec56a2ff91e1322/);
     assert.doesNotMatch(text, /next backend release|下一次后端发布/);
