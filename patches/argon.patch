@@ -71,7 +71,7 @@ index d1382a5..dfe085f 100644
    {
 diff --git a/internal/app/argon.go b/internal/app/argon.go
 new file mode 100644
-index 0000000..19f6310
+index 0000000..00f95b4
 --- /dev/null
 +++ b/internal/app/argon.go
 @@ -0,0 +1,232 @@
@@ -190,7 +190,7 @@ index 0000000..19f6310
 +	var aie *argonIdentityError
 +	if errors.As(err, &aie) {
 +		if strict && modelDowngraded(mc, aie.name) {
-+			return &ModelDowngradedError{Requested: mc.Upstream, Reported: aie.name, AccountID: accountID}, true
++			return &ModelDowngradedError{Requested: cooldownModelKey(mc), Reported: aie.name, AccountID: accountID}, true
 +		}
 +		return err, true
 +	}
@@ -3260,7 +3260,7 @@ index 0000000..0e9c136
 +	}
 +}
 diff --git a/internal/app/gemini.go b/internal/app/gemini.go
-index c0edbc5..50ffe59 100644
+index c0edbc5..3e92ac6 100644
 --- a/internal/app/gemini.go
 +++ b/internal/app/gemini.go
 @@ -15,6 +15,7 @@ import (
@@ -3317,7 +3317,28 @@ index c0edbc5..50ffe59 100644
  	// 4 Neon + 扩展思考：实测回报 "4 Neon High"，思考链走 [4][0][37][0][0]。
  	"gemini-4-neon-thinking": {HexID: hexNeon4, Mode: 3, Thinking: true, Upstream: "4 Neon", UpstreamAliases: []string{"3.1 Pro"}, Desc: "4 Neon with extended thinking; currently answers at the normal tier (the request slot that stops Neon from hanging disables High); needs a signed-in PAID/Ultra account"},
  	// 4 Argon + 扩展思考：Mode=8（选 Argon）+ inner[80]=2（上游现在把这档叫 "High"）。
-@@ -495,7 +501,7 @@ var (
+@@ -261,13 +267,15 @@ func applyNoHangSlots(inner []interface{}, mode int, signedIn bool, tier int, tw
+ 	if mode == 8 {
+ 		applyMode8Slots(inner)
+ 	}
+-	// 付费号的 mode 1（4 Hydrogen）/ mode 6（付费号上是 Auto，实测也回报 4 Hydrogen）不带
+-	// botguard 时会时不时挂起（#118）。2026-12-02 Ultra 号新旧两版同窗交替各 5 次：不带 49
++	// 付费号的 mode 1（4 Hydrogen / 4 Helium）/ mode 6（付费号上是 Auto，实测也回报 4 Hydrogen）
++	// 不带 botguard 时会时不时挂起（#118）。2026-12-02 Ultra 号新旧两版同窗交替各 5 次：不带 49
+ 	// Hydrogen 一次拖到 48 秒、mode 6 一次 60 秒超时另两次 37 / 48 秒；带 40 全部 5-9 秒。
+ 	// 看图请求不带 49 这轮 5/5 正常，但它走的也是 mode 1，一并补上。
+-	// 思考档不补：不带 49 的 Hydrogen High 这轮 5/5、11-30 3/3 都没挂，带了反而回报普通档。
+-	// 免费号不补：免费号不带 49 正常，补了只会让临时对话失效。档位查不到按免费号处理。
+-	if signedIn && paid && (mode == 1 || mode == 6) && tw == thinkingNormal {
++	// 2026-12-21 起 Helium 改名后，付费号 mode 1 思考档不带 inner[49]=40 会回落到 3.5 Flash-Lite
++	// （#145：gemini-4-helium-thinking / gemini-4-hydrogen-thinking 被 strict_model 判降级）。
++	// 思考档与普通档一并补。免费号不补：免费号不带 49 正常，补了只会让临时对话失效。
++	// 档位查不到按免费号处理。mode 3 / mode 8 仍走下面各自的分支。
++	if signedIn && paid && (mode == 1 || mode == 6) {
+ 		inner[49] = 40
+ 	}
+ 	// 4 Neon（mode 3）同理：付费号上不带 botguard（inner[3]/[4]）就挂，inner[49]=40 绕得过去。
+@@ -495,7 +503,7 @@ var (
  	trailingBareURLRe  = regexp.MustCompile(`https?://[^\s)\]>` + "`" + `"'<]+$`)
  	// 帧尾半截的引用标记（[ / [cite / [cite: 1 …）：下一帧补全后会被 stripCiteMarkers 删掉，
  	// 先发出去就跟已发正文对不上前缀了。
@@ -3326,7 +3347,7 @@ index c0edbc5..50ffe59 100644
  )
  
  // trimUnstableTrailingLink 去掉帧尾还没稳定的 URL / Markdown 自动链接片段（来自 #111）。
-@@ -509,9 +515,13 @@ func trimUnstableTrailingLink(s string) string {
+@@ -509,9 +517,13 @@ func trimUnstableTrailingLink(s string) string {
  }
  
  // Push 吃进一帧的累积全文，返回相对上一次的增量；没有新增时返回 ""。
@@ -3342,7 +3363,7 @@ index c0edbc5..50ffe59 100644
  	if len(safe) <= len(d.emitted) {
  		return ""
  	}
-@@ -561,7 +571,7 @@ func (e *pinnedAccountError) Unwrap() error { return e.Err }
+@@ -561,7 +573,7 @@ func (e *pinnedAccountError) Unwrap() error { return e.Err }
  // 自己做。一旦已经吐过内容就不再重试——重试会让客户端收到重复文本。
  func streamGenerate(prompt, latest string, mc ModelConfig,
  	onDelta, onReasoning func(string)) (*StreamResult, error) {
@@ -3351,7 +3372,7 @@ index c0edbc5..50ffe59 100644
  }
  
  // fileRef 是一个已上传附件的引用。
-@@ -576,15 +586,23 @@ type fileRef struct {
+@@ -576,15 +588,23 @@ type fileRef struct {
  //
  // 附件填 inner[0][3]，形状 [[[ref, 1], "文件名"], …]。附件只在登录态可用：
  // 匿名能把文件传上去，但对话里一引用就被服务端回 1100。
@@ -3378,7 +3399,7 @@ index c0edbc5..50ffe59 100644
  		var exhausted *ModelDowngradedError
  		if try > 0 && errors.As(nextErr, &exhausted) && exhausted.Reported == "" {
  			// 换号时已经没号可挑：报上一个号真实的降级（带自报模型名），补上解冻时间
-@@ -602,8 +620,8 @@ func streamGenerateWithFiles(prompt, latest string, mc ModelConfig, pending []pe
+@@ -602,8 +622,8 @@ func streamGenerateWithFiles(prompt, latest string, mc ModelConfig, pending []pe
  	return res, err
  }
  
@@ -3389,7 +3410,7 @@ index c0edbc5..50ffe59 100644
  	var files []fileRef
  
  	// 先挑号，再按它上次绑的出口挑代理 —— 同一个账号要尽量固定从同一个 IP 出去，
-@@ -613,6 +631,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
+@@ -613,6 +633,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
  	// 不发请求，真正发请求的是下面的 getXSRF，它在拿到 slot 之后。
  	// #20 匿名优先：不需要登录态能力时不占用 cookie 账号，走匿名省额度（见 anonFirstEligible）。
  	// 带附件（图/视频）时不能走匿名——下面 uploadBytes 那段会因 cookieStr=="" 直接报错。
@@ -3399,7 +3420,7 @@ index c0edbc5..50ffe59 100644
  	var acct *CookieAccount
  	skip := exclude
  	if mc.PinAccountID > 0 {
-@@ -703,6 +724,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
+@@ -703,6 +726,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
  	// 每个号只给一次「轮转后重试」的机会，避免在一个请求里反复打 accounts.google.com
  	rotatedOnce := map[int64]bool{}
  	for acct != nil && len(tried) < maxCookieTries {
@@ -3409,7 +3430,7 @@ index c0edbc5..50ffe59 100644
  		tried[acct.ID] = true
  		// 归属先记上：这一轮失败了也留痕，面板上看得出是哪个号在坏
  		cookieID, cookieLabel = acct.ID, accountDisplayName(acct)
-@@ -850,26 +874,32 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
+@@ -850,26 +876,32 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
  		ctxUsed     bool
  		ctxErr      error
  	)
@@ -3446,7 +3467,7 @@ index c0edbc5..50ffe59 100644
  	if pendingErr != nil {
  		return attrib(pendingErr)
  	}
-@@ -1024,49 +1054,27 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
+@@ -1024,49 +1056,27 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
  	xsrfRetried := false // XSRF 自愈只做一次，避免死循环
  	t0 := time.Now()
  
@@ -3508,7 +3529,7 @@ index c0edbc5..50ffe59 100644
  		var statusCode int
  		var raw []byte
  		var ttfb int64
-@@ -1074,16 +1082,20 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
+@@ -1074,16 +1084,20 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
  		var err error
  		if useWC {
  			wcReq.Cookie = cookieStr
@@ -3533,7 +3554,7 @@ index c0edbc5..50ffe59 100644
  		// 降级不是出口或 cookie 的错，也不该重试：同一个号再发一次还是降级。
  		var mde *ModelDowngradedError
  		if errors.As(err, &mde) {
-@@ -1095,14 +1107,15 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
+@@ -1095,14 +1109,15 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
  			return res, err
  		}
  		if err != nil {
@@ -3554,7 +3575,7 @@ index c0edbc5..50ffe59 100644
  				break
  			}
  			if !retryAfterTimeout(err) {
-@@ -1111,17 +1124,21 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
+@@ -1111,17 +1126,21 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
  			}
  			if attempt < rtCfg().RetryAttempts-1 {
  				logf("retry %d/%d: %v", attempt+1, rtCfg().RetryAttempts, err)
@@ -3580,7 +3601,7 @@ index c0edbc5..50ffe59 100644
  					xsrfToken = tok
  					body = buildBody(tok)
  					geminiHeaders = buildGeminiHeaders(cookieStr, sapisid, mc.HexID)
-@@ -1130,6 +1147,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
+@@ -1130,6 +1149,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
  					geminiHeaders["x-goog-ext-525005358-jspb"] = sessionHeader
  					attempt--
  					continue
@@ -3590,7 +3611,7 @@ index c0edbc5..50ffe59 100644
  				}
  			}
  			lastErr = fmt.Errorf("upstream HTTP %d: %s", statusCode, truncate(string(raw), 200))
-@@ -1141,7 +1161,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
+@@ -1141,7 +1163,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
  				break
  			}
  			if attempt < rtCfg().RetryAttempts-1 {
@@ -3601,7 +3622,7 @@ index c0edbc5..50ffe59 100644
  			}
  			continue
  		}
-@@ -1180,7 +1202,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
+@@ -1180,7 +1204,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
  			}
  			if attempt < rtCfg().RetryAttempts-1 {
  				logf("retry %d/%d: 空响应（无内容帧，%d 字节）", attempt+1, rtCfg().RetryAttempts, len(raw))
@@ -3612,7 +3633,7 @@ index c0edbc5..50ffe59 100644
  			}
  			continue
  		}
-@@ -1192,7 +1216,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
+@@ -1192,7 +1218,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
  			}
  			if attempt < rtCfg().RetryAttempts-1 {
  				logf("retry %d/%d: %v", attempt+1, rtCfg().RetryAttempts, lastErr)
@@ -3623,7 +3644,7 @@ index c0edbc5..50ffe59 100644
  			}
  			continue
  		}
-@@ -1200,6 +1226,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
+@@ -1200,6 +1228,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
  			recordProxyResult(picked.ID, true, "")
  		}
  		markCookieByStatus(cookieID, 200, "")
@@ -3631,7 +3652,7 @@ index c0edbc5..50ffe59 100644
  		result := &StreamResult{
  			Emitted:          tracker.emitted,
  			EmittedReasoning: rtracker.emitted,
-@@ -1268,6 +1295,82 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
+@@ -1268,6 +1297,82 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
  	return attrib(lastErr)
  }
  
@@ -3714,7 +3735,7 @@ index c0edbc5..50ffe59 100644
  // upstreamModelRe 匹配响应帧里服务端自报的模型显示名（帧的 [42] 位）。
  // 形如 ...,"fbb127bbb056c959",null,null,"3.6 Flash",true,...
  var upstreamModelRe = regexp.MustCompile(`\\"[0-9a-f]{16}\\",null,null,\\"([^"\\]{1,40})\\"`)
-@@ -1348,11 +1451,140 @@ func setAuthUserHeaders(h map[string]string, authuser int) {
+@@ -1348,11 +1453,140 @@ func setAuthUserHeaders(h map[string]string, authuser int) {
  // 实测号活一两小时就失效 —— 所以这些必须收下来并写回账号。
  func doGeminiRequest(endpoint, body string, headers map[string]string, proxyURL string,
  	onLine func(string) error) (int, []byte, int64, []string, error) {
@@ -3856,7 +3877,7 @@ index c0edbc5..50ffe59 100644
  		if err != nil {
  			return 0, nil, 0, nil, err
  		}
-@@ -1360,21 +1592,21 @@ func doGeminiRequest(endpoint, body string, headers map[string]string, proxyURL
+@@ -1360,21 +1594,21 @@ func doGeminiRequest(endpoint, body string, headers map[string]string, proxyURL
  		for k, v := range headers {
  			req.Header.Set(k, v)
  		}
@@ -3883,7 +3904,7 @@ index c0edbc5..50ffe59 100644
  	if err != nil {
  		return 0, nil, 0, nil, err
  	}
-@@ -1382,15 +1614,15 @@ func doGeminiRequest(endpoint, body string, headers map[string]string, proxyURL
+@@ -1382,15 +1616,15 @@ func doGeminiRequest(endpoint, body string, headers map[string]string, proxyURL
  	for k, v := range headers {
  		req.Header.Set(k, v)
  	}
@@ -3903,7 +3924,7 @@ index c0edbc5..50ffe59 100644
  	}
  	return resp.StatusCode, raw, ttfb, resp.Header.Values("Set-Cookie"), nil
  }
-@@ -1768,7 +2000,8 @@ func extractResponseText(raw string) string {
+@@ -1768,7 +2002,8 @@ func extractResponseText(raw string) string {
  				// 整条回复都是代码执行产物（问数学/算式时模型直接跑代码），清洗后被剥空。
  				// 别返回空——那样 callGemini 会当"无内容帧"报 502，用户看到的是调用失败。
  				// 回退：只把 ?code_reference/stdout 标记去掉、保留代码和结果，当普通代码块给。
@@ -3913,7 +3934,7 @@ index c0edbc5..50ffe59 100644
  			}
  			return cleaned
  		}
-@@ -1782,32 +2015,13 @@ var codeArtifactRe = regexp.MustCompile("(?s)```(?:python|javascript|text)\\?cod
+@@ -1782,32 +2017,13 @@ var codeArtifactRe = regexp.MustCompile("(?s)```(?:python|javascript|text)\\?cod
  // 用于清洗后为空时的回退：把标记降级成普通 ```python，保留代码/结果不整条清空。
  var codeMarkerRe = regexp.MustCompile("```(python|javascript|text)\\?code_(?:reference|stdout)&code_event_index=\\d+")
  
@@ -5224,6 +5245,55 @@ index 607c684..15cac6a 100644
  // parseToolChoice 解析 OpenAI 的 tool_choice。
  // 返回 (mode, forcedName)：mode ∈ {"auto","none","required"}；
  // forcedName 非空表示客户端点名了某个函数。
+diff --git a/internal/app/nohang_test.go b/internal/app/nohang_test.go
+index 0dbb47e..52c5c6e 100644
+--- a/internal/app/nohang_test.go
++++ b/internal/app/nohang_test.go
+@@ -11,24 +11,36 @@ func TestApplyNoHangSlots(t *testing.T) {
+ 		tw       int
+ 		want49   interface{}
+ 	}{
+-		{1, true, 6, thinkingNormal, 40},  // 付费号 Hydrogen
+-		{6, true, 6, thinkingNormal, 40},  // 付费号 mode 6（Auto）
+-		{1, true, 6, 2, nil},              // 付费号 Hydrogen High 不补，保住 High
+-		{1, true, 1, thinkingNormal, nil}, // 免费号不补
++		{1, true, 6, thinkingNormal, 40},     // 付费号 Hydrogen / Helium 普通档
++		{6, true, 6, thinkingNormal, 40},     // 付费号 mode 6（Auto）普通档
++		{1, true, 6, thinkingExtended, 40},   // 付费号 mode 1 思考档也补（#145）
++		{6, true, 6, thinkingExtended, 40},   // 付费号 mode 6 思考档也补
++		{1, true, 6, int(thinkingHigh), 40},  // thinkingHigh 映到 High 线值，同样补
++		{6, true, 6, int(thinkingHigh), 40},
++		{1, true, 1, thinkingNormal, nil},    // 免费号不补
+ 		{6, true, 1, thinkingNormal, nil},
+-		{1, true, 0, thinkingNormal, nil},  // 档位查不到按免费号
+-		{1, false, 0, thinkingNormal, nil}, // 匿名不补（带 40 会回空响应）
+-		{3, true, 1, thinkingNormal, 40},   // Neon 只有付费号能用，不查档位
+-		{3, true, 0, 2, 40},                // Neon 思考档不带 49 也挂，照补
++		{1, true, 1, thinkingExtended, nil},  // 免费号思考档也不补
++		{6, true, 1, thinkingExtended, nil},
++		{1, true, 0, thinkingNormal, nil},    // 档位查不到按免费号
++		{1, true, 0, thinkingExtended, nil},
++		{1, false, 0, thinkingNormal, nil},   // 匿名不补（带 40 会回空响应）
++		{1, false, 0, thinkingExtended, nil},
++		{6, false, 0, thinkingNormal, nil},
++		{6, false, 0, thinkingExtended, nil},
++		{3, true, 1, thinkingNormal, 40},     // Neon 只有付费号能用，不查档位
++		{3, true, 0, 2, 40},                  // Neon 思考档不带 49 也挂，照补
+ 		{3, false, 0, thinkingNormal, nil},
+ 		{8, false, 0, thinkingNormal, 40}, // mode 8 照旧全套
+ 		{8, true, 6, thinkingNormal, 40},
++		{8, true, 6, thinkingExtended, 40},
+ 		// #146 Workspace 号：Neon / Carbon 带 40 回 1061，改发 0；Hydrogen 不补
+ 		{3, true, ws, thinkingNormal, 0},
+ 		{3, true, ws, 2, 0},
+ 		{8, true, ws, thinkingNormal, 0},
+ 		{1, true, ws, thinkingNormal, nil},
+ 		{6, true, ws, thinkingNormal, nil},
++		{1, true, ws, thinkingExtended, nil},
++		{6, true, ws, thinkingExtended, nil},
+ 	}
+ 	for _, c := range cases {
+ 		inner := make([]interface{}, innerSlots)
 diff --git a/internal/app/proxy_xsrf_failure_test.go b/internal/app/proxy_xsrf_failure_test.go
 index 65ee24b..fddceaa 100644
 --- a/internal/app/proxy_xsrf_failure_test.go
@@ -5281,6 +5351,37 @@ index 65ee24b..fddceaa 100644
  	if err == nil || strings.Contains(err.Error(), "出口的问题") || !strings.Contains(err.Error(), "「Cookie 池」用「检测」") {
  		t.Fatalf("cookie 失效时提示应指向 Cookie 池，得到 %v", err)
  	}
+diff --git a/internal/app/quota_reset_test.go b/internal/app/quota_reset_test.go
+index 3230308..3c0b380 100644
+--- a/internal/app/quota_reset_test.go
++++ b/internal/app/quota_reset_test.go
+@@ -57,7 +57,7 @@ func TestMarkDowngradedUsesQuotaReset(t *testing.T) {
+ 	waitUntil := func(id int64) time.Time {
+ 		for i := 0; i < 100; i++ {
+ 			downgradeMu.Lock()
+-			u := downgradeUntil[downgradeKey{id, neon.Upstream}]
++			u := downgradeUntil[downgradeKey{id, cooldownModelKey(neon)}]
+ 			downgradeMu.Unlock()
+ 			if u.Equal(reset.Add(quotaResetMargin)) {
+ 				return u
+@@ -66,7 +66,7 @@ func TestMarkDowngradedUsesQuotaReset(t *testing.T) {
+ 		}
+ 		downgradeMu.Lock()
+ 		defer downgradeMu.Unlock()
+-		return downgradeUntil[downgradeKey{id, neon.Upstream}]
++		return downgradeUntil[downgradeKey{id, cooldownModelKey(neon)}]
+ 	}
+ 	if u := waitUntil(11); !u.Equal(reset.Add(quotaResetMargin)) {
+ 		t.Fatalf("用完时应冷却到 %v，得到 %v", reset.Add(quotaResetMargin), u)
+@@ -79,7 +79,7 @@ func TestMarkDowngradedUsesQuotaReset(t *testing.T) {
+ 	<-done2
+ 	time.Sleep(10 * time.Millisecond)
+ 	downgradeMu.Lock()
+-	u := downgradeUntil[downgradeKey{12, neon.Upstream}]
++	u := downgradeUntil[downgradeKey{12, cooldownModelKey(neon)}]
+ 	downgradeMu.Unlock()
+ 	if d := u.Sub(before); d < 299*time.Minute || d > 301*time.Minute {
+ 		t.Fatalf("没用完应维持 300 分钟，得到 %v", d)
 diff --git a/internal/app/request_attrib_test.go b/internal/app/request_attrib_test.go
 index fa76d12..696e808 100644
 --- a/internal/app/request_attrib_test.go
@@ -5828,10 +5929,111 @@ index 0000000..cfdd6cf
 +	}
 +}
 diff --git a/internal/app/strict_model.go b/internal/app/strict_model.go
-index 89eb7d7..bf1319c 100644
+index 89eb7d7..e65ffe5 100644
 --- a/internal/app/strict_model.go
 +++ b/internal/app/strict_model.go
-@@ -184,7 +184,8 @@ func strictLineCheck(mc ModelConfig, accountID func() int64) func(line string) e
+@@ -15,7 +15,7 @@ import (
+ // ModelDowngradedError 表示 strict_model 开着时上游把请求静默降级了。
+ // 它不是上游故障：同一个号重试只会再降级一次，所以重试循环见到它直接停。
+ type ModelDowngradedError struct {
+-	Requested string // 请求模型的显示名（ModelConfig.Upstream）
++	Requested string // 请求档的冷却名（cooldownModelKey：普通档是 Upstream，思考档带 High / Medium）
+ 	Reported  string // 服务端自报实际用的
+ 	AccountID int64  // 被降级的号，0 = 匿名
+ 	// RetryAfter 是全池都在冷却时最早那个号解冻还要多久，0 = 不知道。
+@@ -31,11 +31,34 @@ func (e *ModelDowngradedError) Error() string {
+ 		"(account quota for this model is likely exhausted; strict_model is on)", e.Requested, e.Reported)
+ }
+ 
+-// 被降级的号按（账号, 模型）冷却：额度按档位算，Argon 用完了 Flash 照样能用，
+-// 所以不能把整个号停掉。只放内存——重启后每个号最多再被降级一次就重新记上。
++// 被降级的号按（账号, 模型, 思考档）冷却：额度按档位算，Argon 用完了 Flash 照样能用，
++// 思考档降级也不能把同一路由的普通档一起锁住（#145）。所以不能把整个号停掉。
++// 只放内存——重启后每个号最多再被降级一次就重新记上。
+ type downgradeKey struct {
+ 	accountID int64
+-	model     string // ModelConfig.Upstream
++	model     string // cooldownModelKey(mc)
++}
++
++// cooldownThinking 判断这次请求走的是思考档（扩展思考或 Argon 中档），不是普通档。
++func cooldownThinking(mc ModelConfig) bool {
++	return mc.thinkWire() != thinkingNormal
++}
++
++// cooldownModelKey 是降级冷却的模型键。同一 Upstream 的普通档与思考档分开记；
++// 同一路由、同一思考档的别名（gemini-4-helium-thinking 与 gemini-4-hydrogen-thinking）共用一桶。
++// 普通档仍用 Upstream，思考档带 High / Medium 后缀，错误信息能看出是哪一档。
++func cooldownModelKey(mc ModelConfig) string {
++	if mc.Upstream == "" {
++		return ""
++	}
++	switch mc.thinkWire() {
++	case thinkingMedium:
++		return mc.Upstream + " Medium"
++	case thinkingNormal:
++		return mc.Upstream
++	default:
++		return mc.Upstream + " High"
++	}
+ }
+ 
+ var (
+@@ -58,7 +81,7 @@ func markDowngraded(accountID int64, mc ModelConfig) {
+ 	if accountID == 0 || mins <= 0 {
+ 		return
+ 	}
+-	key := downgradeKey{accountID, mc.Upstream}
++	key := downgradeKey{accountID, cooldownModelKey(mc)}
+ 	fixed := time.Now().Add(time.Duration(mins) * time.Minute)
+ 	downgradeMu.Lock()
+ 	downgradeUntil[key] = fixed
+@@ -76,7 +99,7 @@ func markDowngraded(accountID int64, mc ModelConfig) {
+ 			downgradeUntil[key] = until
+ 		}
+ 		downgradeMu.Unlock()
+-		logf("[strict_model] 账号 #%d 额度已用完，%s 冷却到 %s", accountID, mc.Upstream, until.Format(time.RFC3339))
++		logf("[strict_model] 账号 #%d 额度已用完，%s 冷却到 %s", accountID, cooldownModelKey(mc), until.Format(time.RFC3339))
+ 	}()
+ }
+ 
+@@ -93,7 +116,7 @@ func coolingAccounts(mc ModelConfig) (map[int64]bool, time.Duration) {
+ 			delete(downgradeUntil, k)
+ 			continue
+ 		}
+-		if k.model != mc.Upstream {
++		if k.model != cooldownModelKey(mc) {
+ 			continue
+ 		}
+ 		out[k.accountID] = true
+@@ -126,7 +149,7 @@ func pickAccountForModel(mc ModelConfig, exclude map[int64]bool) (*CookieAccount
+ 		return a, skip, nil
+ 	}
+ 	if len(skip) > 0 && hasCookie() {
+-		return nil, skip, &ModelDowngradedError{Requested: mc.Upstream, RetryAfter: soonest}
++		return nil, skip, &ModelDowngradedError{Requested: cooldownModelKey(mc), RetryAfter: soonest}
+ 	}
+ 	return nil, skip, nil
+ }
+@@ -147,7 +170,7 @@ func retryOnAnotherAccount(res *StreamResult, err error, mc ModelConfig, exclude
+ 	}
+ 	markDowngraded(mde.AccountID, mc)
+ 	exclude[mde.AccountID] = true
+-	logf("[strict_model] 账号 #%d 在 %s 上被降级成 %s", mde.AccountID, mc.Upstream, mde.Reported)
++	logf("[strict_model] 账号 #%d 在 %s 上被降级成 %s", mde.AccountID, cooldownModelKey(mc), mde.Reported)
+ 	return res == nil || (res.Emitted == "" && res.EmittedReasoning == "")
+ }
+ 
+@@ -173,7 +196,7 @@ func strictLineCheck(mc ModelConfig, accountID func() int64) func(line string) e
+ 	}
+ 	return func(line string) error {
+ 		if name := extractUpstreamModel(line); name != "" && modelDowngraded(mc, name) {
+-			return &ModelDowngradedError{Requested: mc.Upstream, Reported: name, AccountID: accountID()}
++			return &ModelDowngradedError{Requested: cooldownModelKey(mc), Reported: name, AccountID: accountID()}
+ 		}
+ 		return nil
+ 	}
+@@ -184,7 +207,8 @@ func strictLineCheck(mc ModelConfig, accountID func() int64) func(line string) e
  var modelNameFoldRe = regexp.MustCompile(`[^a-z0-9.]+`)
  
  func foldModelName(s string) string {
@@ -5841,7 +6043,7 @@ index 89eb7d7..bf1319c 100644
  }
  
  // modelDowngraded 判断服务端自报的显示名是不是请求的那个模型。
-@@ -207,11 +208,41 @@ func modelDowngraded(mc ModelConfig, reported string) bool {
+@@ -207,11 +231,41 @@ func modelDowngraded(mc ModelConfig, reported string) bool {
  	if reportedMediaTool(reported) != 0 {
  		return false
  	}
@@ -5886,7 +6088,7 @@ index 89eb7d7..bf1319c 100644
  		}
  	}
 diff --git a/internal/app/strict_model_test.go b/internal/app/strict_model_test.go
-index 481960f..2e92ac1 100644
+index 481960f..c525862 100644
 --- a/internal/app/strict_model_test.go
 +++ b/internal/app/strict_model_test.go
 @@ -165,6 +165,95 @@ func TestModelDowngraded(t *testing.T) {
@@ -5985,6 +6187,149 @@ index 481960f..2e92ac1 100644
  		{"gemini-3.7-flash", "3.8 Flash", false},
  		{"gemini-4-hydrogen", "4 Hydrogen", false},
  		{"gemini-4-hydrogen-thinking", "4 Hydrogen High", false},
+@@ -247,3 +336,142 @@ func TestReportedMediaTool(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestCooldownModelKeySeparatesThinking(t *testing.T) {
++	pairs := [][2]string{
++		{"gemini-4-helium", "gemini-4-helium-thinking"},
++		{"gemini-4-hydrogen", "gemini-4-hydrogen-thinking"},
++		{"gemini-4-neon", "gemini-4-neon-thinking"},
++		{"gemini-3.6-flash", "gemini-3.6-flash-thinking"},
++	}
++	for _, p := range pairs {
++		normal, thinking := Models[p[0]], Models[p[1]]
++		if cooldownThinking(normal) || !cooldownThinking(thinking) {
++			t.Errorf("%s thinking=%v, %s thinking=%v", p[0], cooldownThinking(normal), p[1], cooldownThinking(thinking))
++		}
++		if cooldownModelKey(normal) != normal.Upstream {
++			t.Errorf("%s 普通档冷却键应仍是 Upstream %q，得到 %q", p[0], normal.Upstream, cooldownModelKey(normal))
++		}
++		if cooldownModelKey(thinking) == cooldownModelKey(normal) {
++			t.Errorf("%s 与 %s 不应共用冷却键 %q", p[0], p[1], cooldownModelKey(normal))
++		}
++		if !strings.Contains(cooldownModelKey(thinking), "High") {
++			t.Errorf("%s 思考档冷却键应标出 High，得到 %q", p[1], cooldownModelKey(thinking))
++		}
++	}
++	if cooldownModelKey(Models["gemini-4-helium"]) != cooldownModelKey(Models["gemini-4-hydrogen"]) {
++		t.Fatal("gemini-4-helium 与 gemini-4-hydrogen 同路由普通档应共用冷却键")
++	}
++	if cooldownModelKey(Models["gemini-4-helium-thinking"]) != cooldownModelKey(Models["gemini-4-hydrogen-thinking"]) {
++		t.Fatal("gemini-4-helium-thinking 与 gemini-4-hydrogen-thinking 同路由思考档应共用冷却键")
++	}
++	med := Models["gemini-4-argon-thinking-medium"]
++	if cooldownModelKey(med) == cooldownModelKey(Models["gemini-4-argon"]) {
++		t.Fatal("Argon 中档不应与普通档共用冷却键")
++	}
++	if cooldownModelKey(med) == cooldownModelKey(Models["gemini-4-argon-thinking"]) {
++		t.Fatal("Argon 中档不应与 High 思考档共用冷却键")
++	}
++}
++
++// #145：思考档降级不能把同一路由的普通档锁住，反过来也一样；同路由同思考档的别名共用一桶。
++func TestDowngradeCooldownIsolatesThinking(t *testing.T) {
++	setStrictModel(t, true)
++	rtMu.Lock()
++	rtVal.StrictModelCooldownMin = 300
++	rtMu.Unlock()
++	resetDowngrades(t)
++	a1 := addTestAccount(t, "helium-cool")
++	a2 := addTestAccount(t, "helium-ok")
++
++	helium := Models["gemini-4-helium"]
++	heliumThink := Models["gemini-4-helium-thinking"]
++	hydrogen := Models["gemini-4-hydrogen"]
++	hydrogenThink := Models["gemini-4-hydrogen-thinking"]
++
++	markDowngraded(a1, heliumThink)
++	if cooling, _ := coolingAccounts(helium); cooling[a1] {
++		t.Fatal("gemini-4-helium-thinking 降级不应冷却非 thinking 的 gemini-4-helium")
++	}
++	if cooling, _ := coolingAccounts(hydrogen); cooling[a1] {
++		t.Fatal("gemini-4-helium-thinking 降级不应冷却非 thinking 的 gemini-4-hydrogen")
++	}
++	if cooling, _ := coolingAccounts(heliumThink); !cooling[a1] {
++		t.Fatal("gemini-4-helium-thinking 降级后该思考档应在冷却")
++	}
++	if cooling, _ := coolingAccounts(hydrogenThink); !cooling[a1] {
++		t.Fatal("同路由同思考档的 gemini-4-hydrogen-thinking 应共用思考档冷却桶")
++	}
++	if _, skip, _ := pickAccountForModel(helium, nil); skip[a1] {
++		t.Fatal("思考档冷却中，普通档 helium 仍应能挑到 a1")
++	}
++	if _, skip, _ := pickAccountForModel(hydrogenThink, nil); !skip[a1] {
++		t.Fatal("思考档冷却中，hydrogen-thinking 应跳过 a1")
++	}
++
++	markDowngraded(a2, hydrogenThink)
++	_, _, err := pickAccountForModel(heliumThink, nil)
++	var mde *ModelDowngradedError
++	if !errors.As(err, &mde) || mde.Reported != "" {
++		t.Fatalf("思考档全池冷却应报降级错误，得到 %v", err)
++	}
++	if !strings.Contains(mde.Error(), "High") && !strings.Contains(strings.ToLower(mde.Error()), "thinking") {
++		t.Fatalf("思考档冷却错误应标明思考档，得到 %q", mde.Error())
++	}
++	if _, _, err := pickAccountForModel(helium, nil); err != nil {
++		t.Fatalf("思考档全池冷却时普通档 helium 仍应能挑号，得到 %v", err)
++	}
++
++	downgradeMu.Lock()
++	downgradeUntil = map[downgradeKey]time.Time{}
++	downgradeMu.Unlock()
++	markDowngraded(a1, helium)
++	if cooling, _ := coolingAccounts(heliumThink); cooling[a1] {
++		t.Fatal("非 thinking 的 gemini-4-helium 降级不应冷却 gemini-4-helium-thinking")
++	}
++	if cooling, _ := coolingAccounts(hydrogenThink); cooling[a1] {
++		t.Fatal("非 thinking 的 gemini-4-helium 降级不应冷却 gemini-4-hydrogen-thinking")
++	}
++	if cooling, _ := coolingAccounts(hydrogen); !cooling[a1] {
++		t.Fatal("同路由普通档的 gemini-4-hydrogen 应共用普通档冷却桶")
++	}
++	if _, skip, _ := pickAccountForModel(heliumThink, nil); skip[a1] {
++		t.Fatal("普通档冷却中，思考档 helium-thinking 仍应能挑到 a1")
++	}
++
++	markDowngraded(a2, hydrogen)
++	_, _, err = pickAccountForModel(helium, nil)
++	if !errors.As(err, &mde) || mde.Reported != "" {
++		t.Fatalf("普通档全池冷却应报降级错误，得到 %v", err)
++	}
++	if strings.Contains(mde.Error(), "High") {
++		t.Fatalf("普通档冷却错误不应标成 High，得到 %q", mde.Error())
++	}
++	if !strings.Contains(mde.Error(), helium.Upstream) {
++		t.Fatalf("普通档冷却错误应带上 %q，得到 %q", helium.Upstream, mde.Error())
++	}
++	if _, _, err := pickAccountForModel(heliumThink, nil); err != nil {
++		t.Fatalf("普通档全池冷却时思考档仍应能挑号，得到 %v", err)
++	}
++}
++
++func TestStrictLineCheckNamesThinkingTier(t *testing.T) {
++	setStrictModel(t, true)
++	think := Models["gemini-4-helium-thinking"]
++	err := strictLineCheck(think, func() int64 { return 7 })(downgradedLine)
++	var mde *ModelDowngradedError
++	if !errors.As(err, &mde) {
++		t.Fatalf("思考档降级行应报 ModelDowngradedError，得到 %v", err)
++	}
++	if mde.Requested != cooldownModelKey(think) {
++		t.Fatalf("思考档降级错误 Requested=%q，期望 %q", mde.Requested, cooldownModelKey(think))
++	}
++	if !strings.Contains(mde.Error(), "High") {
++		t.Fatalf("思考档降级错误应标明 High，得到 %q", mde.Error())
++	}
++	normal := Models["gemini-4-helium"]
++	err = strictLineCheck(normal, func() int64 { return 7 })(downgradedLine)
++	if !errors.As(err, &mde) || mde.Requested != normal.Upstream {
++		t.Fatalf("普通档降级错误应保持 Upstream %q，得到 %v", normal.Upstream, err)
++	}
++}
 diff --git a/internal/app/strict_proxy_binding_test.go b/internal/app/strict_proxy_binding_test.go
 index cf68178..434f812 100644
 --- a/internal/app/strict_proxy_binding_test.go
