@@ -740,10 +740,10 @@ describe('11-21. Forwarding, security stripping, tool/image validation, and stre
     assert.deepEqual(parsedGzip, { status: 'ok', compressed: true });
   });
 
-  it('passes a strict_model downgrade 429 through for Magpie to fail over on', async () => {
+  it('rewrites a strict_model downgrade 429 so Magpie rests only the requested model', async () => {
     const baseURL = `http://127.0.0.1:${serverPort}/v1`;
     const getAuth = async () => ({ type: 'api', key: 'key_123', metadata: { baseURL } });
-    const body = {
+    const backendBody = {
       error: {
         message: 'every cookie account was recently downgraded on 4 Neon (quota exhausted; strict_model is on), retry after 300s',
         type: 'insufficient_quota',
@@ -755,7 +755,7 @@ describe('11-21. Forwarding, security stripping, tool/image validation, and stre
         'Content-Type': 'application/json',
         'Retry-After': '300'
       });
-      res.end(JSON.stringify(body));
+      res.end(JSON.stringify(backendBody));
     };
     const res = await forward(`${baseURL}/chat/completions`, {
       method: 'POST',
@@ -768,7 +768,164 @@ describe('11-21. Forwarding, security stripping, tool/image validation, and stre
     assert.equal(res.status, 429);
     assert.equal(res.headers.get('retry-after'), '300');
     assert.equal(res.headers.get('x-magpie-sign-in'), null);
+    const rewritten = await res.json();
+    assert.equal(rewritten.error.type, 'quota_exceeded');
+    assert.equal(rewritten.error.code, 'model_downgraded');
+    assert.equal(JSON.stringify(rewritten).includes('insufficient_quota'), false);
+    assert.match(rewritten.error.message, /(?:^|[^A-Za-z0-9._-])gemini-4-neon-thinking(?:[^A-Za-z0-9._-]|$)/);
+    assert.match(rewritten.error.message, /quota exhausted/);
+    assert.match(rewritten.error.message, /retry after 300s/);
+  });
+
+  it('names the base model Magpie asked for when a thinking twin is sent upstream', async () => {
+    const baseURL = `http://127.0.0.1:${serverPort}/v1`;
+    const getAuth = async () => ({ type: 'api', key: 'twin_downgrade_key', metadata: { baseURL } });
+    serverHandler = async (req, res) => {
+      if (req.url === '/v1/models') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          object: 'list',
+          data: [
+            { id: 'gemini-4-helium', object: 'model' },
+            { id: 'gemini-4-helium-thinking', object: 'model' }
+          ]
+        }));
+        return;
+      }
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      assert.equal(JSON.parse(raw).model, 'gemini-4-helium-thinking');
+      res.writeHead(429, {
+        'Content-Type': 'application/json',
+        'Retry-After': '16746'
+      });
+      res.end(JSON.stringify({
+        error: {
+          message: 'every cookie account was recently downgraded on 4 Hydrogen (quota exhausted; strict_model is on), retry after 4h39m6s',
+          type: 'insufficient_quota',
+          code: 'model_downgraded'
+        }
+      }));
+    };
+    const res = await forward(`${baseURL}/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'gemini-4-helium',
+        reasoning_effort: 'high',
+        stream: true,
+        messages: [{ role: 'user', content: 'hello' }]
+      })
+    }, getAuth, settings({ baseURL }));
+    assert.equal(res.status, 429);
+    assert.equal(res.headers.get('retry-after'), '16746');
+    assert.match(res.headers.get('content-type') || '', /json/);
+    const rewritten = await res.json();
+    assert.equal(rewritten.error.type, 'quota_exceeded');
+    assert.equal(rewritten.error.code, 'model_downgraded');
+    assert.equal(JSON.stringify(rewritten).includes('insufficient_quota'), false);
+    // Magpie's namesModel does not treat gemini-4-helium as present inside
+    // gemini-4-helium-thinking, so the base ID Magpie routed on must stand alone.
+    assert.match(rewritten.error.message, /(?:^|[^A-Za-z0-9._-])gemini-4-helium(?:[^A-Za-z0-9._-]|$)/);
+    assert.match(rewritten.error.message, /(?:^|[^A-Za-z0-9._-])gemini-4-helium-thinking(?:[^A-Za-z0-9._-]|$)/);
+  });
+
+  it('passes an account-quota 429 that is not model_downgraded through unchanged', async () => {
+    const baseURL = `http://127.0.0.1:${serverPort}/v1`;
+    const getAuth = async () => ({ type: 'api', key: 'key_123', metadata: { baseURL } });
+    const body = {
+      error: {
+        message: 'You exceeded your current quota',
+        type: 'insufficient_quota',
+        code: 'insufficient_quota'
+      }
+    };
+    serverHandler = (req, res) => {
+      res.writeHead(429, {
+        'Content-Type': 'application/json',
+        'Retry-After': '60'
+      });
+      res.end(JSON.stringify(body));
+    };
+    const res = await forward(`${baseURL}/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'gemini-4-neon',
+        messages: [{ role: 'user', content: 'hello' }]
+      })
+    }, getAuth, settings({ baseURL }));
+    assert.equal(res.status, 429);
+    assert.equal(res.headers.get('retry-after'), '60');
     assert.deepEqual(await res.json(), body);
+  });
+
+  it('passes a non-downgrade 429 through unchanged', async () => {
+    const baseURL = `http://127.0.0.1:${serverPort}/v1`;
+    const getAuth = async () => ({ type: 'api', key: 'key_123', metadata: { baseURL } });
+    const body = {
+      error: {
+        message: 'no free IP slot',
+        type: 'rate_limit_exceeded',
+        code: 'ip_slot_full'
+      }
+    };
+    serverHandler = (req, res) => {
+      res.writeHead(429, {
+        'Content-Type': 'application/json',
+        'Retry-After': '12'
+      });
+      res.end(JSON.stringify(body));
+    };
+    const res = await forward(`${baseURL}/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'gemini-4-neon',
+        messages: [{ role: 'user', content: 'hello' }]
+      })
+    }, getAuth, settings({ baseURL }));
+    assert.equal(res.status, 429);
+    assert.equal(res.headers.get('retry-after'), '12');
+    assert.deepEqual(await res.json(), body);
+  });
+
+  it('rewrites a model_downgraded 429 on the plugin fetch Magpie calls', async () => {
+    const baseURL = `http://127.0.0.1:${serverPort}/v1`;
+    serverHandler = (req, res) => {
+      res.writeHead(429, {
+        'Content-Type': 'application/json',
+        'Retry-After': '300'
+      });
+      res.end(JSON.stringify({
+        error: {
+          message: 'every cookie account was recently downgraded on 4 Hydrogen (quota exhausted; strict_model is on), retry after 4h39m6s',
+          type: 'insufficient_quota',
+          code: 'model_downgraded'
+        }
+      }));
+    };
+    const plugin = await GeminiWebPlugin({}, { baseURL, requestTimeoutMs: 5000 });
+    const pluginFetch = (await plugin.auth.loader(async () => ({
+      type: 'api',
+      key: 'key_123',
+      metadata: { baseURL }
+    }))).fetch;
+    const res = await pluginFetch(`${baseURL}/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'gemini-4-hydrogen',
+        messages: [{ role: 'user', content: 'hello' }]
+      })
+    });
+    assert.equal(res.status, 429);
+    assert.equal(res.headers.get('retry-after'), '300');
+    const rewritten = await res.json();
+    assert.equal(rewritten.error.type, 'quota_exceeded');
+    assert.equal(rewritten.error.code, 'model_downgraded');
+    assert.equal(JSON.stringify(rewritten).includes('insufficient_quota'), false);
+    assert.match(rewritten.error.message, /(?:^|[^A-Za-z0-9._-])gemini-4-hydrogen(?:[^A-Za-z0-9._-]|$)/);
   });
 
   it('17. Tools disabled failure returns 400 without fetch vs opt-in pass', async () => {
