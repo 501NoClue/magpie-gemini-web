@@ -55,15 +55,14 @@ it('ships pinned optimized and rollback downloads for all six supported targets'
     assert.match(text, /4\.37\.0-magpie\.4/);
     assert.match(text, /backend-v4\.37\.0-magpie\.4/);
     assert.match(text, new RegExp(patchHash));
-    assert.match(text, /404/);
-    assert.match(text, /not published yet|尚未发布/);
+    assert.match(text, /The six platform binaries are published on that tag|六个平台的二进制已随该标签发布/);
+    assert.doesNotMatch(text, /not published yet|尚未发布|尚未上传|404/);
     assert.match(text, /cookie-session|Set-Cookie|Cookie/);
     assert.match(text, /prefix-less Carbon|Carbon \/ Argon|Carbon, and Argon|Neon \/ Carbon \/ Argon/);
     assert.match(text, /Helium/);
     assert.match(text, /gemini-4-helium/);
     assert.match(text, /gemini-4-helium-thinking/);
     assert.match(text, /inner\[49\]=40/);
-    assert.doesNotMatch(text, /The six platform binaries are published on that tag|六个平台的二进制已随该标签发布/);
     assert.doesNotMatch(text, /c6952a2577753b0773d5967b31b9a62bb0ff7e5008943c80bec56a2ff91e1322/);
     assert.doesNotMatch(text, /next backend release|下一次后端发布/);
   }
