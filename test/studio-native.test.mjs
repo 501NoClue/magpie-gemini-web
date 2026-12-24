@@ -26,6 +26,7 @@ import {
   validateConfig,
   validateProxy,
   verifyProcessIdentity,
+  studioProcessStarted,
   computeFileHash,
   checkStudioHealth,
   isConnectRefused,
@@ -701,10 +702,86 @@ describe('AI Studio Native Lifecycle & Safety Unit Tests', () => {
     }
   });
 
-  it('a child that exits during startup does not leave backend.pid behind', { skip: process.platform === 'win32' }, async () => {
-    const { dataDir } = installedStandIn('exited-child');
-    await assert.rejects(ensureStudio({ dataDir, fetchFn: offlineFetch, startTimeoutMs: 2000 }), /exited during startup/);
+  it('a child that exits during startup does not leave backend.pid behind', async () => {
+    const { dataDir, bin } = installedStandIn('exited-child');
+    const options = { dataDir, fetchFn: offlineFetch, startTimeoutMs: 4000 };
+    if (process.platform === 'win32') {
+      fs.copyFileSync(process.execPath, bin, fs.constants.COPYFILE_FICLONE);
+      options.spawnFn = (file, args, spawnOptions) => spawn(file, ['-e', 'process.stderr.write("stand-in exited during startup\\n"); process.exit(0)', '--', ...args], spawnOptions);
+    }
+    await assert.rejects(ensureStudio(options), err => {
+      assert.match(err.message, /exited during startup/);
+      if (process.platform === 'win32') {
+        assert.match(err.message, /stand-in exited during startup/);
+        assert.match(err.message, /another AIStudio2API instance is already running/);
+      }
+      return true;
+    });
     assert.equal(fs.existsSync(path.join(dataDir, 'backend.pid')), false);
+  });
+
+  it('startup failure includes the backend.log tail', async () => {
+    const { dataDir, bin } = installedStandIn('startup-log-tail');
+    fs.copyFileSync(process.execPath, bin, fs.constants.COPYFILE_FICLONE);
+    await assert.rejects(ensureStudio({
+      dataDir,
+      fetchFn: offlineFetch,
+      startTimeoutMs: 4000,
+      spawnFn: (_file, _args, spawnOptions) => spawn(process.execPath, ['-e', 'process.stderr.write("backend failed to bind\\n"); process.exit(1)'], spawnOptions)
+    }), /backend failed to bind/);
+    assert.equal(fs.existsSync(path.join(dataDir, 'backend.pid')), false);
+  });
+
+  it('startup adopts a replacement process of the same binary', { timeout: 15000 }, async () => {
+    const { dataDir, bin } = installedStandIn('startup-replacement');
+    fs.copyFileSync(process.execPath, bin, fs.constants.COPYFILE_FICLONE);
+    const port = localStudio({ dataDir }).port;
+    const nodeLib = path.join(path.dirname(fs.realpathSync(process.execPath)), '..', 'lib');
+    let live;
+    try {
+      const local = await ensureStudio({
+        dataDir,
+        managementOnly: true,
+        startTimeoutMs: 8000,
+        spawnFn(file, args, spawnOptions) {
+          live = spawn(file, ['-e', STAND_IN_SERVICE, '--', ...args], {
+            ...spawnOptions,
+            env: { ...spawnOptions.env, PORT: String(port), VERSION: STUDIO_VERSION, DYLD_LIBRARY_PATH: nodeLib, LD_LIBRARY_PATH: nodeLib }
+          });
+          return spawn(process.execPath, ['-e', 'process.exit(0)'], spawnOptions);
+        }
+      });
+      assert.equal(local.port, port);
+      assert.equal((await studioStatus({ dataDir })).status, 'running');
+      const recorded = Number(fs.readFileSync(path.join(dataDir, 'backend.pid'), 'utf8').trim());
+      assert.equal(recorded, live.pid);
+      assert.deepEqual(await stopStudio({ dataDir }), { stopped: true });
+      live = undefined;
+    } finally {
+      if (live) {
+        try { live.kill('SIGKILL'); } catch {}
+        await new Promise(resolve => live.exitCode !== null || live.signalCode !== null ? resolve() : live.once('exit', resolve));
+      }
+      await stopStudio({ dataDir, fetchFn: offlineFetch }).catch(() => {});
+    }
+  });
+
+  it('process start fingerprints ignore a PID that has already exited', () => {
+    assert.equal(studioProcessStarted(9999999), null);
+    const started = studioProcessStarted(process.pid);
+    assert.equal(typeof started, 'string');
+    assert.ok(started.length > 0);
+  });
+
+  it('Windows process start lookup does not call methods on a missing CIM process', () => {
+    const calls = [];
+    const run = (...args) => { calls.push(args); return ''; };
+    assert.equal(studioProcessStarted(process.pid, 'win32', run), null);
+    assert.equal(calls.length, 1);
+    assert.match(calls[0][1].at(-1), /if \(-not \$p -or -not \$p\.CreationDate\) \{ return \}/);
+    assert.equal(calls[0][2].env.TARGET_PID, String(process.pid));
+    assert.equal(calls[0][2].timeout, 20000);
+    assert.deepEqual(calls[0][2].stdio, ['ignore', 'pipe', 'pipe']);
   });
 
   it('Windows process discovery uses the full binary path and listener ownership', () => {
@@ -712,9 +789,18 @@ describe('AI Studio Native Lifecycle & Safety Unit Tests', () => {
     const run = (...args) => { calls.push(args); return '123\r\n123\r\n456\r\n'; };
     assert.deepEqual(studioProcessPids('/custom dir/package/aistudio2api.exe', 'win32', run), [123, 456]);
     assert.equal(calls[0][2].env.TARGET_BINARY, path.resolve('/custom dir/package/aistudio2api.exe'));
+    const realBin = path.join(tmpRoot, 'realpath-discovery', 'aistudio2api.exe');
+    fs.mkdirSync(path.dirname(realBin), { recursive: true });
+    fs.writeFileSync(realBin, 'stand-in');
+    const realCalls = [];
+    studioProcessPids(realBin, 'win32', (...args) => { realCalls.push(args); return ''; });
+    assert.equal(realCalls[0][2].env.TARGET_BINARY, fs.realpathSync(realBin));
+    assert.equal(realCalls[0][2].env.TARGET_OLD_BINARY, path.join(path.dirname(fs.realpathSync(realBin)), '.aistudio2api.exe.old'));
     assert.match(calls[0][1].at(-1), /Get-CimInstance Win32_Process \| Where-Object/);
     assert.ok(!calls[0][1].at(-1).includes('aistudio2api.exe'), 'filenames are passed through environment variables, never interpolated into PowerShell');
-    assert.match(calls[0][1].at(-1), /ExecutablePath -eq \$env:TARGET_BINARY/);
+    assert.match(calls[0][1].at(-1), /ExecutablePath/);
+    assert.match(calls[0][1].at(-1), /\$env:TARGET_BINARY/);
+    assert.match(calls[0][1].at(-1), /Get-Item -LiteralPath/);
     assert.equal(calls[0][2].timeout, 20000);
     assert.deepEqual(studioListenerPids(2048, 'win32', run), [123, 456]);
     assert.equal(calls[1][2].env.TARGET_PORT, '2048');
