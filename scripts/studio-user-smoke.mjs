@@ -118,6 +118,12 @@ export async function smokeOfficialStudio({ binary, version, archivePath } = {})
     await smokeAccountConnection(dataDir);
     await smokeStudioLifecycle(bin);
     console.log(`PASS official ${report.version}: ${selected ? 'custom path and cleanup preservation' : 'automatic installation and writable update directory'}, upstream settings, manual connection page, enabled updater, unchanged credentials and restart without release checks`);
+  } catch (err) {
+    try {
+      const log = fs.readFileSync(path.join(dataDir, 'backend.log'), 'utf8').trim();
+      if (log) console.error(log.slice(-4000));
+    } catch {}
+    throw err;
   } finally {
     local ||= localStudio({ dataDir });
     const stopped = !local || (await stopStudio({ dataDir }).catch(() => ({ stopped: false }))).stopped;
