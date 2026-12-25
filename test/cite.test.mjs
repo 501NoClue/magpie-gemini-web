@@ -209,6 +209,145 @@ describe('29. Gemini citation markers are taken out of replies', () => {
     assert.equal(citeJSON('not json [cite: 1]'), 'not json [cite: 1]');
   });
 
+  it('matches the reference regexes across citation and partial-tail edge cases', () => {
+    const REF_MARKER = /[ \t]*\[cite:\s*\d+(?:\s*,\s*\d+)*\s*\]|\[cite_(?:start|end)\]/g;
+    const REF_PARTIAL = /[ \t]*(?:\[(?:c(?:i(?:t(?:e(?:_(?:s(?:t(?:a(?:r(?:t)?)?)?)?|e(?:n(?:d)?)?)?|:[\d,\s]*)?)?)?)?)?)?$/;
+    const cases = [
+      '',
+      'plain text without markers',
+      'a [cite: 1] b',
+      'a\t [cite: 1, 2, 30]b',
+      'a\n[cite: 1]\n[cite: 2]',
+      'a [cite:\n1 ,\t 2\r ]b',
+      'a [cite: 1\u00a0,\u20032]b',
+      'foo [cite_start] [cite: 1]',
+      'foo [cite_start][cite: 1]',
+      'foo [cite_end] [cite: 1]',
+      'a[cite:12]b [cite_end]c',
+      '[cite: 1 [cite: 2]',
+      ' [cite: [cite: 1]',
+      '[cite: 1, [cite: 2]',
+      '[cite: 1, [cite_start]',
+      '[cite:[cite: 1]',
+      '[cite: 1,]',
+      '[cite: ]',
+      '[cite: x]',
+      '[cite_start',
+      '[cite_start[cite_end]',
+      'hello   ',
+      'hello\n   ',
+      'hello\u00a0  ',
+      'hello [',
+      'hello [c',
+      'hello [ci',
+      'hello [cit',
+      'hello [cite',
+      'hello [cite_',
+      'hello [cite_s',
+      'hello [cite_st',
+      'hello [cite_sta',
+      'hello [cite_star',
+      'hello [cite_start',
+      'hello [cite_e',
+      'hello [cite_en',
+      'hello [cite_end',
+      'hello [cite_end ',
+      'hello [cite:',
+      'hello [cite: ',
+      'hello [cite: 1, 2  ',
+      'hello [cite: 1,\n 2',
+      'hello [cite: 1\u00a0',
+      'hello [cite: 1, [ci',
+      'hello [cite: 1, [cite_start',
+      'hello [cite: 1, [cite: 2',
+      'a[[ci',
+      '[[[[[[[[[[[[',
+      'a[cite_[ci',
+      'x[cite_start]',
+      'x[cite_end]',
+      '  [cite:123',
+      'abc: 1   ',
+      'abcdef: 1   '
+    ];
+    for (const sample of cases) {
+      const expectedStripped = sample.replace(REF_MARKER, '');
+      assert.equal(stripCites(sample), expectedStripped, `stripCites(${JSON.stringify(sample)})`);
+
+      const f = new CiteFilter();
+      const expectedTail = REF_PARTIAL.exec(expectedStripped)[0];
+      const expectedOut = expectedStripped.slice(0, expectedStripped.length - expectedTail.length);
+      assert.equal(f.push(sample), expectedOut, `CiteFilter.push(${JSON.stringify(sample)})`);
+      assert.equal(f.held, expectedTail, `CiteFilter.held(${JSON.stringify(sample)})`);
+      assert.equal(f.flush(), expectedTail, `CiteFilter.flush(${JSON.stringify(sample)})`);
+    }
+  });
+
+  it('runs in linear O(N) time on long whitespace and adversarial inputs without ReDoS', () => {
+    const spaces20k = ' '.repeat(20000) + 'x';
+    const trailingCite = ' '.repeat(20000) + '[cite: 1]';
+    const openMarkers = '[cite:'.repeat(5000);
+    const brokenList = '[cite: ' + '1, '.repeat(5000) + 'x';
+
+    const start = performance.now();
+    assert.equal(stripCites(spaces20k), spaces20k);
+    assert.equal(stripCites(trailingCite), '');
+    assert.equal(stripCites(openMarkers), openMarkers);
+    assert.equal(stripCites(brokenList), brokenList);
+
+    const f = new CiteFilter();
+    assert.equal(f.push(spaces20k), spaces20k);
+    assert.equal(f.held, '');
+    assert.equal(f.push(brokenList), brokenList);
+    assert.equal(f.held, '');
+    const elapsedMs = performance.now() - start;
+    assert.ok(elapsedMs < 50, `expected O(N) cite scanning < 50ms, took ${elapsedMs.toFixed(2)}ms`);
+  });
+
+  it('flushes only finished choice(s) on finish_reason without corrupting still-streaming choices', async () => {
+    const text = sse([
+      { id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'm', choices: [
+        { index: 0, delta: { content: 'zero [ci' } },
+        { index: 1, delta: { content: 'one [ci' } }
+      ] },
+      // Choice 0 finishes while choice 1 is still streaming a split [cite: 1] marker.
+      { id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'm', choices: [
+        { index: 0, delta: {}, finish_reason: 'stop' },
+        { index: 1, delta: { content: '' }, finish_reason: null }
+      ] },
+      { id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'm', choices: [
+        { index: 1, delta: { content: 'te: 1] done' }, finish_reason: 'stop' }
+      ] },
+      '[DONE]'
+    ]);
+    const events = await readEvents(citeStream(streamOf(text, [7, 13, 19])));
+    assert.equal(textAt(events, 0, 'content'), 'zero [ci');
+    assert.equal(textAt(events, 1, 'content'), 'one done');
+    // Choice 0's finish chunk must contain choice 0's held tail and NOT choice 1's held tail.
+    const finish0 = events.find(e => e?.choices?.some(c => c.index === 0 && c.finish_reason === 'stop'));
+    assert.equal(finish0.choices.find(c => c.index === 0).delta.content, ' [ci');
+    assert.equal(finish0.choices.find(c => c.index === 1).delta.content, '');
+  });
+
+  it('strips citations in multi-line SSE events with event:/id:/comment headers and multi-line data', async () => {
+    const rawSse = [
+      'event: message\nid: 1\ndata: ' + JSON.stringify(chunk({ content: 'hello [ci' })),
+      ': keep-alive comment\nevent: message\nid: 2\ndata: ' + JSON.stringify(chunk({ content: 'te: 1] world' })),
+      'id: 3\ndata: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"m",\ndata: "choices":[{"index":0,"delta":{"content":" [cite_start]ok[cite: 2]"}}]}',
+      'event: done\ndata: [DONE]'
+    ].join('\n\n') + '\n\n';
+
+    const out = await textOf(citeStream(streamOf(rawSse, [5, 11, 17])));
+    const blocks = out.split('\n\n').filter(Boolean);
+    assert.equal(blocks.length, 4);
+    assert.ok(blocks[0].startsWith('event: message\nid: 1\ndata: '));
+    assert.ok(blocks[1].startsWith(': keep-alive comment\nevent: message\nid: 2\ndata: '));
+    assert.ok(blocks[2].startsWith('id: 3\ndata: '));
+    assert.equal(blocks[3], 'event: done\ndata: [DONE]');
+
+    const chunks = blocks.slice(0, 3).map(b => JSON.parse(b.split('\n').find(l => l.startsWith('data: ')).slice(6)));
+    assert.equal(chunks.map(c => c.choices[0].delta.content).join(''), 'hello world ok');
+  });
+
   describe('through forward()', () => {
     let server;
     let handler;
@@ -563,6 +702,108 @@ describe('30. Gemini Web drops reasoning that arrives after the answer', () => {
     ]);
     assert.equal(JSON.stringify(events).includes('late0'), false);
     assert.equal(events.at(-1), '[DONE]');
+  });
+
+  it('drops late reasoning in multi-line SSE events with event:/id:/comment headers', async () => {
+    const rawSse = [
+      'event: message\nid: 1\ndata: ' + JSON.stringify(chunk({ reasoning_content: 'pre' })),
+      'event: message\nid: 2\ndata: ' + JSON.stringify(chunk({ content: 'A' })),
+      'event: message\nid: 3\ndata: ' + JSON.stringify(chunk({ reasoning_content: 'late-only' })),
+      ': note\nid: 4\ndata: ' + JSON.stringify(chunk({ reasoning_content: 'late-mixed', content: 'B' })),
+      'event: done\ndata: [DONE]'
+    ].join('\n\n') + '\n\n';
+
+    const standalone = await textOf(dropLateReasoning(streamOf(rawSse, [4, 11, 7])));
+    const fused = await textOf(citeStream(streamOf(rawSse, [4, 11, 7]), {
+      releaseReasoningBeforeContent: true,
+      dropLateReasoning: true
+    }));
+    assert.equal(fused, standalone);
+
+    const blocks = standalone.split('\n\n').filter(Boolean);
+    assert.equal(blocks.length, 4); // id: 3 dropped completely along with its headers
+    assert.equal(standalone.includes('late-only'), false);
+    assert.equal(standalone.includes('late-mixed'), false);
+    assert.equal(standalone.includes('id: 3'), false);
+    assert.ok(blocks[2].startsWith(': note\nid: 4\ndata: '));
+    assert.equal(blocks[3], 'event: done\ndata: [DONE]');
+  });
+
+  it('matches piped dropLateReasoning(citeStream(...)) byte-for-byte in fused single-pass mode', async () => {
+    const scenarios = [
+      sse(reporter({ finish_reason: null })) + ': ping\n\n',
+      sse([
+        chunk({ reasoning_content: 'hello [ci' }),
+        chunk({ content: 'A[cite: 1]' }),
+        chunk({ reasoning_content: 'late [ci' }),
+        chunk({ content: 'B' }),
+        chunk({}, { finish_reason: 'stop' }),
+        '[DONE]'
+      ]),
+      sse([
+        chunk({ reasoning_content: 'hello [ci' }),
+        '[DONE]'
+      ]),
+      sse([
+        chunk({ reasoning_content: 'hello [ci' }),
+        chunk({}, { finish_reason: 'stop' }),
+        '[DONE]'
+      ]),
+      sse([
+        chunk({ role: 'assistant' }),
+        chunk({ reasoning_content: 'hello ' }),
+        chunk({ content: 'A' }),
+        chunk({ content: 'B' }),
+        {
+          id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'gemini-4-argon',
+          choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          usage: { total_tokens: 3 }
+        },
+        '[DONE]'
+      ]),
+      sse([
+        chunk({ reasoning_content: 'pre [ci', content: 'A' }),
+        chunk({ reasoning_content: 'after' }),
+        '[DONE]'
+      ]),
+      sse([
+        { id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'm', choices: [
+          { index: 0, delta: { reasoning_content: 'r0 [ci' } },
+          { index: 1, delta: { reasoning_content: 'r1 [ci' } }
+        ] },
+        { id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'm', choices: [
+          { index: 0, delta: { content: 'A' } }
+        ] },
+        { id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'm', choices: [
+          { index: 1, delta: { content: 'C' } },
+          { index: 0, delta: { reasoning_content: 'late0' } }
+        ] },
+        { id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'm', choices: [
+          { index: 0, delta: {}, finish_reason: 'stop' }
+        ] },
+        { id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'm', choices: [
+          { index: 1, delta: { content: 'D[cite: 2]' }, finish_reason: 'stop' }
+        ] },
+        '[DONE]'
+      ])
+    ];
+
+    for (const raw of scenarios) {
+      for (const variant of [raw, raw.replace(/\n/g, '\r\n')]) {
+        for (const releaseReasoningBeforeContent of [true, false]) {
+          const piped = await textOf(dropLateReasoning(citeStream(streamOf(variant, [3, 7, 13]), { releaseReasoningBeforeContent })));
+          const fused = await textOf(citeStream(streamOf(variant, [3, 7, 13]), { releaseReasoningBeforeContent, dropLateReasoning: true }));
+          assert.equal(fused, piped);
+        }
+      }
+    }
+
+    // Unchanged chunk passes through verbatim without re-serializing JSON formatting.
+    const prettyRaw = 'data: { "id": "c1", "choices": [ { "index": 0, "delta": { "content": "plain" } } ] }\n\ndata: [DONE]\n\n';
+    assert.equal(
+      await textOf(citeStream(streamOf(prettyRaw, [prettyRaw.length]), { releaseReasoningBeforeContent: true, dropLateReasoning: true })),
+      prettyRaw
+    );
   });
 
   describe('through forward()', () => {

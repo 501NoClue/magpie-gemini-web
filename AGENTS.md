@@ -5,9 +5,9 @@ Keep this file compact and link-checked: every path reference is validated by `s
 ## 1. Core Architecture & Invariants
 
 - **Zero runtime or dev npm dependencies**: `package.json` keeps empty dependencies so `npm test`, `npm run check`, and published plugin installs run directly on bare `Node >= 22` and `Bun`. Use `node:*` built-ins only (`bun:sqlite` is gated on `globalThis.Bun` in `lib/usage.mjs`).
-- **Strict module layering**: `lib/` never imports `index.mjs`, `scripts/`, or `test/`; `index.mjs` never imports `scripts/` or `test/`. Keep `package.json` `files` closure self-contained (`closed-package-files-graph`).
-- **Process liveness & containers**: Never probe raw `process.kill(pid, 0)` directly outside `lib/proc.mjs`; use `processAlive`, `processExists`, and `zombie` in `lib/proc.mjs` so Linux `Z`/`X` zombie processes and OS PID reuse are rejected safely. Container loopback proxy warnings live in `lib/proc.mjs` (`isContainerEnv`, `dockerProxyHint`).
-- **Cross-host lock & auto-update safety**: `lib/studio-updates.mjs` (`acquireStudioUse`, `beginMaintenance`, `holdStudioResponse`, `updateStudioAutomatically`) coordinates concurrent plugin hosts via unique per-claim files, `{ pid, started, token }` ownership fingerprints, write-then-recheck fencing, and content-checked stale unlink. Formal model: `docs/models/studio-lock-protocol.tla` and `docs/models/studio-lock-statechart.md`.
+- **Strict module layering**: `lib/` never imports `index.mjs`, `scripts/`, or `test/`; `index.mjs` never imports `scripts/` or `test/`. `lib/shared/` is the lowest foundation layer (only imports `lib/shared/`, `lib/proc.mjs`, or `lib/i18n.mjs`), and `lib/native.mjs` / `lib/native-config.mjs` / `lib/native-lifecycle.mjs` never import Studio modules. Keep `package.json` `files` closure self-contained (`closed-package-files-graph`).
+- **Process liveness & containers**: Never probe raw `process.kill(pid, 0)` directly outside `lib/proc.mjs`; use `processAlive`, `processExists`, and `zombie` in `lib/proc.mjs` plus process identity helpers in `lib/shared/proc-inspect.mjs` so Linux `Z`/`X` zombie processes and OS PID reuse are rejected safely. Container loopback proxy warnings live in `lib/proc.mjs` (`isContainerEnv`, `dockerProxyHint`).
+- **Cross-host lock & auto-update safety**: `lib/studio-updates.mjs` (`acquireStudioUse`, `beginMaintenance`, `holdStudioResponse`, `updateStudioAutomatically`) coordinates concurrent plugin hosts via unique per-claim files, `{ pid, started, token }` ownership fingerprints, write-then-recheck fencing, and content-checked stale unlink; setup locks and atomic writes share `lib/shared/fs-utils.mjs` (`withSetupLock`, `writeFileAtomic`). Formal model: `docs/models/studio-lock-protocol.tla` and `docs/models/studio-lock-statechart.md`.
 - **Unix LF everywhere**: Keep `.mjs`, `.cjs`, `.js`, `.yml`, `.tla`, and `.md` files with `\n` endings (`jsconfig.json` enables IDE navigation without TypeScript compile steps).
 
 ## 2. Subsystem -> Verification Map
@@ -16,11 +16,14 @@ Keep this file compact and link-checked: every path reference is validated by `s
 | :--- | :--- | :--- |
 | Static guardrails & IDE links | `scripts/check-guardrails.mjs`, `jsconfig.json` | `test/guardrails.test.mjs` (`npm run check`) |
 | Process liveness & Docker proxy hints | `lib/proc.mjs` | `test/zombie.test.mjs`, `test/studio-docker.test.mjs`, `test/backend.test.mjs` |
+| Shared foundation (locks, proc inspect, cookies) | `lib/shared/fs-utils.mjs`, `lib/shared/proc-inspect.mjs`, `lib/shared/cookies.mjs` | `test/shared-utils.test.mjs`, `test/zombie.test.mjs`, `test/cleanup.test.mjs` |
+| Gemini Web plugin, backend & setup | `index.mjs`, `lib/web-forward.mjs`, `lib/web-auth.mjs`, `lib/backend.mjs`, `lib/backend-config.mjs`, `lib/backend-images.mjs`, `lib/backend-models.mjs`, `lib/setup.mjs`, `lib/proxy-recovery.mjs`, `lib/cite.mjs` | `test/backend.test.mjs`, `test/setup.test.mjs`, `test/cite.test.mjs`, `test/task.test.mjs` |
+| Native Gemini Web daemon & lifecycle | `lib/native.mjs`, `lib/native-config.mjs`, `lib/native-lifecycle.mjs` | `test/native.test.mjs`, `test/backend-release.test.mjs`, `test/zombie.test.mjs` |
 | Studio cross-host lock & updater | `lib/studio-updates.mjs`, `docs/models/studio-lock-protocol.tla` | `test/studio-updates.test.mjs`, `test/studio-update-outcomes.test.mjs`, `test/studio-lock-model.test.mjs` |
-| Studio lifecycle & native install | `lib/studio-native.mjs`, `index.mjs`, `lib/studio-upstream.mjs` | `test/studio-native.test.mjs`, `test/studio-official.test.mjs`, `test/studio-pins.test.mjs` |
-| Magpie plugin HTTP / Bun runtime | `index.mjs`, `lib/usage.mjs` | `test/studio-connect.test.mjs`, `test/studio-connect-legacy.test.mjs` (Node & `bun test`) |
+| Studio lifecycle, native install & web plugin | `lib/studio-native.mjs`, `lib/studio.mjs`, `lib/studio/`, `lib/studio-upstream.mjs` | `test/studio-native.test.mjs`, `test/studio.test.mjs`, `test/studio-official.test.mjs`, `test/studio-pins.test.mjs` |
+| Studio connect UI & Bun runtime | `lib/studio-connect.mjs`, `lib/studio-connect-legacy.mjs`, `lib/studio-page.mjs`, `lib/studio/connect-http.mjs`, `lib/studio/connect-proxy.mjs`, `lib/usage.mjs` | `test/studio-connect.test.mjs`, `test/studio-connect-legacy.test.mjs` (Node & `bun test`), `test/studio-page.test.mjs`, `test/usage.test.mjs` |
 | Plugin UI language | `lib/i18n.mjs` | `test/i18n.test.mjs` |
-| Standalone backend & cleanup | `lib/cleanup.mjs`, `lib/cleanup-detached.cjs` | `test/cleanup.test.mjs`, `test/backend.test.mjs`, `test/backend-release.test.mjs` |
+| Standalone cleanup & uninstall watcher | `lib/cleanup.mjs`, `lib/cleanup-detached.cjs` | `test/cleanup.test.mjs` |
 | Release & npm propagation | `scripts/verify-published-package.mjs`, `scripts/release-plugin.mjs` | `test/release-plugin.test.mjs`, `.github/workflows/verify-package.yml` |
 | Diff interrogation & CI | `scripts/interrogate-diff.mjs` | `test/interrogate-diff.test.mjs`, `.github/workflows/test.yml`, `.github/workflows/studio-upstream-watch.yml` |
 

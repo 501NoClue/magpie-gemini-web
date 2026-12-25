@@ -12,12 +12,12 @@ const HAZARD_RULES = [
   },
   {
     category: 'process-liveness',
-    pattern: /\b(?:process\.kill|processAlive|processExists|zombie|setProcRoot|studioProcessStarted)\b/,
+    pattern: /\b(?:process\.kill|processAlive|processExists|zombie|setProcRoot|studioProcessStarted|processStarted|verifyProcessIdentity)\b/,
     question: 'Are Linux Z/X zombies and OS PID reuse handled without raw kill-zero probes (`lib/proc.mjs`), and are permissions errors (`EPERM`) distinguished from `ESRCH`?'
   },
   {
     category: 'filesystem-lock-or-state',
-    pattern: /\b(?:writeFileSync|rmSync|unlinkSync|renameSync)\b|\.lock\b|\.studio-use\./,
+    pattern: /\b(?:writeFileSync|writeFileAtomic|withSetupLock|rmSync|unlinkSync|renameSync)\b|\.lock\b|\.studio-use\./,
     question: 'Do lock/state writes use atomic/exclusive staging or unique per-owner claims with write-then-recheck fencing and content-checked stale cleanup?'
   },
   {
@@ -188,6 +188,40 @@ function mapFileToSubsystemsAndTests(file, state) {
     state.tests.add('test/backend.test.mjs');
     state.tests.add('test/studio-lock-model.test.mjs');
     state.tests.add('test/studio-docker.test.mjs');
+    state.tests.add('test/shared-utils.test.mjs');
+  }
+  if (file.startsWith('lib/shared/')) {
+    state.subsystems.add('shared-utils');
+    state.tests.add('test/shared-utils.test.mjs');
+    if (file === 'lib/shared/fs-utils.mjs') {
+      state.tests.add('test/native.test.mjs');
+      state.tests.add('test/backend.test.mjs');
+      state.tests.add('test/cleanup.test.mjs');
+      state.tests.add('test/studio-native.test.mjs');
+      state.tests.add('test/studio-user-backend.test.mjs');
+      state.tests.add('test/studio.test.mjs');
+      state.tests.add('test/zombie.test.mjs');
+    } else if (file === 'lib/shared/proc-inspect.mjs') {
+      state.subsystems.add('proc-liveness');
+      state.tests.add('test/zombie.test.mjs');
+      state.tests.add('test/native.test.mjs');
+      state.tests.add('test/cleanup.test.mjs');
+      state.tests.add('test/studio-native.test.mjs');
+      state.tests.add('test/studio-migration.test.mjs');
+      state.tests.add('test/studio-lock-model.test.mjs');
+    } else if (file === 'lib/shared/cookies.mjs') {
+      state.subsystems.add('setup');
+      state.tests.add('test/setup.test.mjs');
+      state.tests.add('test/studio-native.test.mjs');
+      state.tests.add('test/studio-docker.test.mjs');
+      state.tests.add('test/studio.test.mjs');
+    } else {
+      state.tests.add('test/native.test.mjs');
+      state.tests.add('test/setup.test.mjs');
+      state.tests.add('test/studio-native.test.mjs');
+      state.tests.add('test/cleanup.test.mjs');
+      state.tests.add('test/zombie.test.mjs');
+    }
   }
   if (file === 'lib/studio-updates.mjs' || file.startsWith('docs/models/')) {
     state.subsystems.add('studio-updates-lock');
@@ -201,6 +235,12 @@ function mapFileToSubsystemsAndTests(file, state) {
     state.tests.add('test/studio-pins.test.mjs');
     state.tests.add('test/studio-updates.test.mjs');
   }
+  if (file === 'lib/studio-release.json') {
+    state.subsystems.add('studio-runtime');
+    state.tests.add('test/studio-pins.test.mjs');
+    state.tests.add('test/studio-official.test.mjs');
+    state.tests.add('test/studio-migration.test.mjs');
+  }
   if (file === 'lib/studio-native.mjs' || file === 'index.mjs' || /^scripts\/studio.*\.mjs$/.test(file)) {
     state.subsystems.add('studio-runtime');
     state.tests.add('test/studio-native.test.mjs');
@@ -211,44 +251,118 @@ function mapFileToSubsystemsAndTests(file, state) {
     state.tests.add('test/studio-lock-model.test.mjs');
     state.tests.add('test/studio-docker.test.mjs');
     state.tests.add('test/studio.test.mjs');
+    state.tests.add('test/studio-user-backend.test.mjs');
+    state.tests.add('test/studio-migration.test.mjs');
     state.tests.add('test/studio-page.test.mjs');
+  }
+  if (file === 'index.mjs' || /^lib\/web-[^/]+\.mjs$/.test(file)) {
+    state.subsystems.add('web-plugin');
+    state.tests.add('test/backend.test.mjs');
+    state.tests.add('test/setup.test.mjs');
+    state.tests.add('test/usage.test.mjs');
+    state.tests.add('test/cleanup.test.mjs');
+    state.tests.add('test/i18n.test.mjs');
+    state.tests.add('test/task.test.mjs');
+    state.tests.add('test/studio-docker.test.mjs');
+    state.tests.add('test/cite.test.mjs');
   }
   if (file === 'lib/studio.mjs') {
     state.subsystems.add('studio-web');
     state.tests.add('test/studio.test.mjs');
     state.tests.add('test/studio-migration.test.mjs');
     state.tests.add('test/studio-user-backend.test.mjs');
+    state.tests.add('test/i18n.test.mjs');
   }
   if (file === 'lib/studio-page.mjs') {
     state.subsystems.add('studio-ui');
     state.tests.add('test/studio-page.test.mjs');
     state.tests.add('test/studio.test.mjs');
   }
-  if (file === 'lib/studio-connect.mjs' || file === 'lib/studio-connect-legacy.mjs') {
+  if (file === 'lib/studio-connect.mjs' || file === 'lib/studio-connect-legacy.mjs' || /^lib\/studio\/connect-[^/]+\.mjs$/.test(file)) {
     state.subsystems.add('studio-connect');
     state.tests.add('test/studio-connect.test.mjs');
     state.tests.add('test/studio-connect-legacy.test.mjs');
+    if (file === 'lib/studio/connect-http.mjs') {
+      state.tests.add('test/studio-page.test.mjs');
+    }
+  } else if (/^lib\/studio\/(settings|models|usage|signin)\.mjs$/.test(file)) {
+    state.subsystems.add('studio-web');
+    state.tests.add('test/studio.test.mjs');
+    state.tests.add('test/studio-migration.test.mjs');
+    state.tests.add('test/studio-user-backend.test.mjs');
+    state.tests.add('test/studio-native.test.mjs');
+    state.tests.add('test/studio-docker.test.mjs');
+    state.tests.add('test/i18n.test.mjs');
+    if (file === 'lib/studio/signin.mjs') {
+      state.tests.add('test/studio-connect.test.mjs');
+      state.tests.add('test/studio-page.test.mjs');
+    }
+  } else if (/^lib\/studio\/.*\.mjs$/.test(file)) {
+    state.subsystems.add('studio-runtime');
+    state.tests.add('test/studio-native.test.mjs');
+    state.tests.add('test/studio-official.test.mjs');
+    state.tests.add('test/studio-connect.test.mjs');
+    state.tests.add('test/studio-connect-legacy.test.mjs');
+    state.tests.add('test/studio-updates.test.mjs');
+    state.tests.add('test/studio-lock-model.test.mjs');
+    state.tests.add('test/studio-docker.test.mjs');
+    state.tests.add('test/studio.test.mjs');
+    state.tests.add('test/studio-user-backend.test.mjs');
+    state.tests.add('test/studio-migration.test.mjs');
+    state.tests.add('test/studio-page.test.mjs');
+    state.tests.add('test/zombie.test.mjs');
   }
-  if (file === 'lib/native.mjs') {
+  if (/^lib\/native(?:-[^/]+)?\.mjs$/.test(file)) {
     state.subsystems.add('native-plugin');
     state.tests.add('test/native.test.mjs');
+    state.tests.add('test/backend-release.test.mjs');
+    state.tests.add('test/setup.test.mjs');
+    state.tests.add('test/cleanup.test.mjs');
+    state.tests.add('test/zombie.test.mjs');
   }
-  if (file === 'lib/setup.mjs') {
+  if (file === 'lib/setup.mjs' || file === 'lib/proxy-recovery.mjs') {
     state.subsystems.add('setup');
+    state.tests.add('test/setup.test.mjs');
+    state.tests.add('test/backend.test.mjs');
+    state.tests.add('test/i18n.test.mjs');
+  }
+  if (file === 'lib/i18n.mjs') {
+    state.subsystems.add('i18n');
+    state.tests.add('test/i18n.test.mjs');
+    state.tests.add('test/studio-native.test.mjs');
+    state.tests.add('test/studio.test.mjs');
     state.tests.add('test/setup.test.mjs');
   }
   if (file === 'lib/cite.mjs') {
     state.subsystems.add('cite');
     state.tests.add('test/cite.test.mjs');
+    state.tests.add('test/backend.test.mjs');
   }
-  if (file === 'index.mjs' || file === 'lib/studio-native.mjs' || file.startsWith('lib/studio-connect') || /^scripts\/studio.*\.mjs$/.test(file) || /^test\/studio-connect.*\.test\.mjs$/.test(file)) {
+  if (
+    file === 'index.mjs' ||
+    file === 'lib/studio-native.mjs' ||
+    file.startsWith('lib/studio-connect') ||
+    /^lib\/studio\/connect-[^/]+\.mjs$/.test(file) ||
+    file === 'lib/studio/signin.mjs' ||
+    (/^lib\/studio\/.*\.mjs$/.test(file) && !/^lib\/studio\/(settings|models|usage)\.mjs$/.test(file)) ||
+    /^scripts\/studio.*\.mjs$/.test(file) ||
+    /^test\/studio-connect.*\.test\.mjs$/.test(file)
+  ) {
     state.needsBunStudioConnect = true;
   }
-  if (/^lib\/backend.*\.mjs$/.test(file) || /^scripts\/backend.*\.mjs$/.test(file)) {
+  if (/^lib\/backend.*\.mjs$/.test(file) || /^scripts\/backend.*\.mjs$/.test(file) || file === 'lib/backend-release.json') {
     state.subsystems.add('backend');
     state.tests.add('test/backend.test.mjs');
     state.tests.add('test/backend-release.test.mjs');
     state.tests.add('test/zombie.test.mjs');
+    if (/^lib\/backend.*\.mjs$/.test(file)) {
+      state.tests.add('test/cite.test.mjs');
+      state.tests.add('test/studio.test.mjs');
+    }
+    if (file === 'lib/backend-release.json') {
+      state.tests.add('test/native.test.mjs');
+      state.tests.add('test/release-plugin.test.mjs');
+    }
   }
   if (file === 'lib/usage.mjs' || file.startsWith('lib/cleanup')) {
     state.subsystems.add('usage-cleanup');
@@ -277,6 +391,21 @@ function mapFileToSubsystemsAndTests(file, state) {
   if (/^test\/[^/]+\.test\.mjs$/.test(file)) {
     state.subsystems.add('tests');
     state.tests.add(file);
+  }
+  if (file.startsWith('test/helpers/')) {
+    state.subsystems.add('tests');
+    if (file === 'test/helpers/studio-lock-runtime.mjs') {
+      state.tests.add('test/studio-lock-model.test.mjs');
+    } else if (file === 'test/helpers/studio-official.mjs') {
+      state.tests.add('test/studio-official.test.mjs');
+      state.tests.add('test/studio-updates.test.mjs');
+    } else if (file === 'test/helpers/studio-legacy.mjs') {
+      state.tests.add('test/studio-native.test.mjs');
+      state.tests.add('test/studio-migration.test.mjs');
+    } else if (file === 'test/helpers/host-login-contract.mjs') {
+      state.tests.add('test/setup.test.mjs');
+      state.tests.add('test/studio.test.mjs');
+    }
   }
 }
 
@@ -376,12 +505,15 @@ export function analyzeDiff({ files = [], patch = '', cwd = process.cwd(), filte
       const existingBunTests = bunTests.filter(rel => fs.existsSync(path.join(cwd, rel)));
       if (existingBunTests.length > 0) bunTests = existingBunTests;
     }
-    commands.push({
-      label: `bun test ${bunTests.join(' ')} --timeout 15000`,
-      command: 'bun',
-      args: ['test', ...bunTests, '--timeout', '15000'],
-      optionalRuntime: 'bun'
-    });
+    // Run each node:test file in its own `bun test` call so Bun 1.2.x does not skip the second file.
+    for (const testFile of bunTests) {
+      commands.push({
+        label: `bun test ${testFile} --timeout 15000`,
+        command: 'bun',
+        args: ['test', testFile, '--timeout', '15000'],
+        optionalRuntime: 'bun'
+      });
+    }
   }
 
   commands.push(

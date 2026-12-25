@@ -12,9 +12,20 @@ on:
     paths:
       - 'index.mjs'
       - 'lib/proc.mjs'
+      - 'lib/i18n.mjs'
+      - 'lib/cite.mjs'
+      - 'lib/setup.mjs'
+      - 'lib/proxy-recovery.mjs'
+      - 'lib/backend*.mjs'
+      - 'lib/cleanup.mjs'
+      - 'lib/cleanup-detached.cjs'
+      - 'lib/shared/**/*.mjs'
       - 'lib/studio*.mjs'
+      - 'lib/studio/**/*.mjs'
+      - 'lib/studio-release.json'
       - 'scripts/studio*.mjs'
       - 'test/studio*.mjs'
+      - 'test/shared-utils.test.mjs'
       - 'test/zombie.test.mjs'
       - 'test/helpers/studio*.mjs'
       - 'package.json'
@@ -57,7 +68,9 @@ jobs:
       - name: Test installation, lifecycle and account integration with isolated fixtures
         run: npm test
       - name: Check connection pages in the Magpie plugin runtime
-        run: bun test test/studio-connect*.test.mjs --timeout 15000
+        run: |
+          bun test test/studio-connect.test.mjs --timeout 15000
+          bun test test/studio-connect-legacy.test.mjs --timeout 15000
       - name: Pack and verify the actual installed package against the official backend
         env:
           AI_STUDIO_GITHUB_TOKEN: ${{ github.token }}

@@ -1697,30 +1697,57 @@ describe('AI Studio Native Lifecycle & Safety Unit Tests', () => {
     const dataDir = path.join(tmpRoot, 'saved-proxy-test');
     ensureStudioConfig(dataDir, 'http://127.0.0.1:1082', { port: await freePort() });
 
-    // A curl that records its arguments and fails like a refused download
+    // A curl that records its arguments (and stdin config) and fails like a refused download
     const fakeBin = path.join(tmpRoot, 'fake-curl-bin');
     fs.mkdirSync(fakeBin, { recursive: true });
-    fs.writeFileSync(path.join(fakeBin, 'curl'), '#!/bin/sh\nprintf "%s\\n" "$@" > "$CURL_ARGS"\nfor arg do case "$arg" in https://api.github.com/*) cp "$CURL_ARGS" "$CURL_ARGS.api"; cat "$CURL_RELEASE"; exit 0;; esac; done\necho "curl: (7) Failed to connect to 127.0.0.1 port 1082" >&2\nexit 7\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(fakeBin, 'curl'), '#!/bin/sh\nprintf "%s\\n" "$@" > "$CURL_ARGS"\nfor arg do case "$arg" in https://api.github.com/*) cp "$CURL_ARGS" "$CURL_ARGS.api"; cat > "$CURL_ARGS.api.stdin"; cat "$CURL_RELEASE"; exit 0;; esac; done\ncat > "$CURL_ARGS.stdin"\nif [ -n "$CURL_FAIL_STDERR" ]; then printf "%s\\n" "$CURL_FAIL_STDERR" >&2; else echo "curl: (7) Failed to connect to ${CURL_FAIL_TARGET:-127.0.0.1 port 1082}" >&2; fi\nexit 7\n', { mode: 0o755 });
     const argsFile = path.join(tmpRoot, 'curl-args.txt');
     const curlArgs = () => fs.readFileSync(argsFile, 'utf8').split('\n');
+    const curlStdin = () => fs.readFileSync(`${argsFile}.stdin`, 'utf8');
 
-    const saved = { PATH: process.env.PATH, AI_STUDIO_PROXY: process.env.AI_STUDIO_PROXY, CURL_ARGS: process.env.CURL_ARGS, CURL_RELEASE: process.env.CURL_RELEASE };
+    const saved = { PATH: process.env.PATH, AI_STUDIO_PROXY: process.env.AI_STUDIO_PROXY, CURL_ARGS: process.env.CURL_ARGS, CURL_RELEASE: process.env.CURL_RELEASE, CURL_FAIL_TARGET: process.env.CURL_FAIL_TARGET, CURL_FAIL_STDERR: process.env.CURL_FAIL_STDERR };
     try {
       process.env.PATH = `${fakeBin}${path.delimiter}${process.env.PATH}`;
       delete process.env.AI_STUDIO_PROXY;
+      delete process.env.CURL_FAIL_TARGET;
+      delete process.env.CURL_FAIL_STDERR;
       process.env.CURL_ARGS = argsFile;
       process.env.CURL_RELEASE = path.join(tmpRoot, 'curl-release.json');
       fs.writeFileSync(process.env.CURL_RELEASE, JSON.stringify(official.release));
 
-      // The error says why curl failed
+      // The error says why curl failed, and proxy travels over --config - stdin (never argv)
       await assert.rejects(installStudio({ dataDir }), /via curl \(status: 7\): curl: \(7\) Failed to connect to 127\.0\.0\.1 port 1082/);
-      assert.equal(curlArgs()[curlArgs().indexOf('--proxy') + 1], 'http://127.0.0.1:1082');
+      assert.ok(!curlArgs().includes('--proxy'), 'archive download keeps proxy out of argv');
+      assert.equal(curlArgs()[curlArgs().indexOf('--config') + 1], '-');
+      assert.match(curlStdin(), /^proxy = "http:\/\/127\.0\.0\.1:1082"$/m);
       const metadataArgs = fs.readFileSync(`${argsFile}.api`, 'utf8').split('\n');
-      assert.equal(metadataArgs[metadataArgs.indexOf('--proxy') + 1], 'http://127.0.0.1:1082');
+      const metadataStdin = fs.readFileSync(`${argsFile}.api.stdin`, 'utf8');
+      assert.ok(!metadataArgs.includes('--proxy'), 'metadata lookup keeps proxy out of argv');
+      assert.equal(metadataArgs[metadataArgs.indexOf('--config') + 1], '-');
+      assert.match(metadataStdin, /^proxy = "http:\/\/127\.0\.0\.1:1082"$/m);
+
+      // Proxy credentials echoed in curl stderr are scrubbed before truncating at 500 chars
+      process.env.CURL_FAIL_TARGET = 'http://alice:super-secret@127.0.0.1:1082';
+      await assert.rejects(installStudio({ dataDir, proxy: 'http://alice:super-secret@127.0.0.1:1082' }), err => {
+        assert.match(err.message, /http:\/\/\*\*\*@127\.0\.0\.1:1082/);
+        assert.doesNotMatch(err.message, /super-secret/);
+        return true;
+      });
+      delete process.env.CURL_FAIL_TARGET;
+      process.env.CURL_FAIL_STDERR = `${'x'.repeat(485)} http://alice:TOP_SECRET_BOUNDARY@127.0.0.1:1082 failed`;
+      await assert.rejects(installStudio({ dataDir, proxy: 'http://alice:TOP_SECRET_BOUNDARY@127.0.0.1:1082' }), err => {
+        assert.doesNotMatch(err.message, /TOP_SECRET/);
+        assert.match(err.message, /http:\/\/\*\*\*@/);
+        return true;
+      });
+      delete process.env.CURL_FAIL_STDERR;
 
       // An explicit empty proxy turns it off
       await assert.rejects(installStudio({ dataDir, proxy: '' }), /via curl/);
       assert.ok(!curlArgs().includes('--proxy'));
+      assert.ok(!curlArgs().includes('--config'));
+      assert.equal(curlStdin(), '');
+      assert.equal(fs.readFileSync(`${argsFile}.api.stdin`, 'utf8'), '');
 
       // A proxy an older config.json kept counts only while .env saves none, not one cleared
       const configPath = path.join(dataDir, 'config.json');
@@ -1728,6 +1755,8 @@ describe('AI Studio Native Lifecycle & Safety Unit Tests', () => {
       saveStudioProxy(dataDir, '');
       await assert.rejects(installStudio({ dataDir }), /via curl/);
       assert.ok(!curlArgs().includes('--proxy'), 'a proxy cleared in the admin page stays cleared');
+      assert.ok(!curlArgs().includes('--config'), 'cleared proxy sends no curl config');
+      assert.equal(curlStdin(), '');
     } finally {
       for (const [k, v] of Object.entries(saved)) {
         if (v === undefined) delete process.env[k];
@@ -2096,3 +2125,294 @@ describe('Sign-in progress sources', () => {
     assert.deepEqual(camoufoxState(path.join(dir, 'none'), 'linux', { CAMOUFOX_PATH: '/opt/camoufox/camoufox-bin' }), { ready: true });
   });
 });
+
+describe('Studio native refactor regressions', () => {
+  let dir;
+  before(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-studio-regressions-')); });
+  after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  it('readyStudio detects STARTING -> STOPPED disabled or blocked accounts immediately without 120s hang', { timeout: 5000 }, async () => {
+    for (const scenario of ['disabled', 'blocked']) {
+      const dataDir = path.join(dir, `starting-stopped-${scenario}`);
+      ensureStudioConfig(dataDir, '', { port: 2048 });
+      const bin = path.join(dataDir, 'package', process.platform === 'win32' ? 'aistudio2api.exe' : 'aistudio2api');
+      fs.mkdirSync(path.dirname(bin), { recursive: true });
+      fs.writeFileSync(bin, 'stand-in', { mode: 0o755 });
+      if (process.platform === 'win32') fs.writeFileSync(path.join(dataDir, 'aistudio2api.exe'), 'stand-in');
+
+      let statusCalls = 0;
+      const accounts = scenario === 'disabled'
+        ? [{ id: 'off@example.com', enabled: false, state: 'disabled' }]
+        : [{ id: 'restricted@example.com', enabled: true, state: 'restricted', message: 'Account restricted' }];
+      const fetchFn = async url => {
+        if (url.includes('/api/auth/login')) return new Response('{}', { headers: { 'Set-Cookie': 'aistudio_admin=reg; Path=/' } });
+        if (url.includes('/api/status')) {
+          statusCalls++;
+          const state = statusCalls === 1 ? 'STARTING' : 'STOPPED';
+          return Response.json({
+            version: STUDIO_VERSION, running: false, ready: false, state,
+            accounts: { total: 1, ready: 0, busy: 0, cooldown: 0, auth_required: 0 }
+          });
+        }
+        if (url.includes('/api/accounts')) return Response.json({ accounts });
+        return Response.json({});
+      };
+
+      const started = Date.now();
+      if (scenario === 'disabled') {
+        const local = await ensureStudio({ dataDir, fetchFn, generationTimeoutMs: 120000 });
+        assert.equal(studioAccountsDisabled(local), true);
+      } else {
+        await assert.rejects(ensureStudio({ dataDir, fetchFn, generationTimeoutMs: 120000 }), /Account restricted/);
+      }
+      assert.ok(Date.now() - started < 2000, `${scenario} should exit quickly instead of waiting 120s`);
+    }
+  });
+
+  it('readStudioEnv strips UTF-8 BOM and launchLockedStudio filters lowercase AISTUDIO_/WAA_ env vars', async t => {
+    const dataDir = path.join(dir, 'bom-and-env');
+    ensureStudioConfig(dataDir, '', { port: 2048 });
+    const bin = path.join(dataDir, 'package', process.platform === 'win32' ? 'aistudio2api.exe' : 'aistudio2api');
+    fs.mkdirSync(path.dirname(bin), { recursive: true });
+    fs.writeFileSync(bin, 'stand-in', { mode: 0o755 });
+    if (process.platform === 'win32') fs.writeFileSync(path.join(dataDir, 'aistudio2api.exe'), 'stand-in');
+
+    const envPath = path.join(dataDir, '.env');
+    fs.writeFileSync(envPath, '\uFEFF' + fs.readFileSync(envPath, 'utf8'));
+    const parsed = readStudioEnv(dataDir);
+    assert.equal(parsed.ADMIN_AUTH_ENABLED, 'true');
+
+    const saved = { aistudio_custom: process.env.aistudio_custom, waa_custom: process.env.waa_custom };
+    process.env.aistudio_custom = 'leak-me';
+    process.env.waa_custom = 'leak-me-too';
+    t.after(() => {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    });
+
+    let spawnedEnv;
+    await ensureStudio({
+      dataDir,
+      managementOnly: true,
+      fetchFn: async url => {
+        if (!spawnedEnv) throw Object.assign(new Error('refused'), { code: 'ECONNREFUSED' });
+        if (url.includes('/api/auth/login')) return new Response('{}', { headers: { 'Set-Cookie': 'aistudio_admin=bom; Path=/' } });
+        if (url.includes('/api/status')) return Response.json({ version: STUDIO_VERSION, running: true, ready: false, state: 'RUNNING', accounts: { total: 0 } });
+        return Response.json({});
+      },
+      spawnFn: (_file, _args, options) => {
+        spawnedEnv = options.env;
+        return { on() {}, unref() {} };
+      }
+    });
+    assert.equal('aistudio_custom' in spawnedEnv, false);
+    assert.equal('waa_custom' in spawnedEnv, false);
+  });
+
+  it('studioAdmin deduplicates concurrent cold logins, cancels discarded bodies, and preserves HTTP error status', async () => {
+    let loginCount = 0;
+    let loginBodyCancelled = 0;
+    const local = {
+      origin: 'http://127.0.0.1:43210',
+      baseURL: 'http://127.0.0.1:43210/v1',
+      adminUsername: 'dedup-user',
+      adminPassword: crypto.randomBytes(8).toString('hex')
+    };
+    const fetchFn = async url => {
+      if (url.includes('/api/auth/login')) {
+        loginCount++;
+        await new Promise(r => setTimeout(r, 20));
+        return new Response(new ReadableStream({
+          cancel() { loginBodyCancelled++; }
+        }), { headers: { 'Set-Cookie': 'aistudio_admin=shared-tok; Path=/' } });
+      }
+      if (url.includes('/api/malformed-err')) {
+        return new Response('<html>bad gateway</html>', { status: 502, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.includes('/api/json-err')) {
+        return new Response(JSON.stringify({ message: 'quota exhausted' }), { status: 429, headers: { 'Content-Type': 'application/json' } });
+      }
+      return Response.json({ ok: true });
+    };
+
+    const results = await Promise.all([
+      studioAdmin(local, 'GET', '/api/a', null, { fetchFn }),
+      studioAdmin(local, 'GET', '/api/b', null, { fetchFn }),
+      studioAdmin(local, 'GET', '/api/c', null, { fetchFn })
+    ]);
+    assert.equal(results.length, 3);
+    assert.equal(loginCount, 1, 'concurrent cold admin calls share a single login');
+    assert.equal(loginBodyCancelled, 1, 'login response body is cancelled to free the socket');
+
+    await assert.rejects(
+      studioAdmin(local, 'GET', '/api/malformed-err', null, { fetchFn }),
+      err => err.status === 502 && /HTTP 502/.test(err.message)
+    );
+    await assert.rejects(
+      studioAdmin(local, 'GET', '/api/json-err', null, { fetchFn }),
+      err => err.status === 429 && /quota exhausted/.test(err.message)
+    );
+  });
+
+  it('nodeFetch handles 204, 205, and 304 null-body statuses without throwing', async t => {
+    const server = http.createServer((req, res) => {
+      const code = Number(req.url.slice(1)) || 200;
+      res.writeHead(code);
+      res.end();
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => { server.closeAllConnections?.(); server.close(); });
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    for (const code of [204, 205, 304]) {
+      const res = await nodeFetch(`${origin}/${code}`);
+      assert.equal(res.status, code);
+      assert.equal(res.body, null);
+    }
+  });
+
+  it('hasStudioAuthArg matches Windows value-quoted -auth="DIR" without matching sibling prefix dirs', async () => {
+    const { hasStudioAuthArg } = await import('../lib/studio/process.mjs');
+    const dataDir = path.join(dir, 'win auth dir');
+    const authDir = path.resolve(dataDir, 'auth');
+    const runWith = cmd => () => cmd;
+    assert.equal(hasStudioAuthArg(process.pid, dataDir, 'win32', runWith(`"C:\\aistudio2api.exe" -open-ui=false -auth="${authDir}"`)), true);
+    assert.equal(hasStudioAuthArg(process.pid, dataDir, 'win32', runWith(`"C:\\aistudio2api.exe" "-auth=${authDir}" -open-ui=false`)), true);
+    assert.equal(hasStudioAuthArg(process.pid, dataDir, 'win32', runWith(`"C:\\aistudio2api.exe" -auth="${authDir} extra"`)), false);
+  });
+
+  it('swapPackageAtomically aborts manifest overwrite and restart if package restore fails during rollback', async t => {
+    const { swapPackageAtomically } = await import('../lib/studio/install.mjs');
+    const dataDir = path.join(dir, 'rollback-restore-fail');
+    fs.mkdirSync(path.join(dataDir, 'package'), { recursive: true });
+    fs.writeFileSync(path.join(dataDir, 'package', 'aistudio2api'), 'old-binary');
+    const oldManifest = JSON.stringify({ version: '0.3.6' }) + '\n';
+    const newManifest = JSON.stringify({ version: '0.3.7' }) + '\n';
+    fs.writeFileSync(path.join(dataDir, 'install-manifest.json'), oldManifest);
+
+    const stage = path.join(dataDir, '.package.stage.test');
+    fs.mkdirSync(stage, { recursive: true });
+    fs.writeFileSync(path.join(stage, 'aistudio2api'), 'new-binary');
+
+    const origRmSync = fs.rmSync;
+    let restarted = false;
+    const rmMock = t.mock.method(fs, 'rmSync', (target, opts) => {
+      if (path.resolve(String(target)) === path.resolve(path.join(dataDir, 'package'))) {
+        throw Object.assign(new Error('simulated EPERM removing failed package'), { code: 'EPERM' });
+      }
+      return origRmSync(target, opts);
+    });
+    try {
+      await assert.rejects(
+        swapPackageAtomically({
+          dataDir,
+          platform: 'linux',
+          stagePackageDir: stage,
+          manifestBytes: newManifest,
+          afterSwap: async () => {
+            throw Object.assign(new Error('new binary failed health'), { studioRejectedRelease: true });
+          },
+          onRollbackAfterRestore: async () => { restarted = true; }
+        }),
+        err => err.code === 'EPERM' && err.studioRejectedRelease === true
+      );
+      assert.equal(restarted, false, 'must not restart service when package rollback failed');
+      assert.equal(
+        fs.readFileSync(path.join(dataDir, 'install-manifest.json'), 'utf8'),
+        newManifest,
+        'must not overwrite install-manifest.json with old manifest while failed package remains on disk'
+      );
+    } finally {
+      rmMock.mock.restore();
+    }
+  });
+
+  it('studioAdmin shared login isolates tight caller timeouts and wakes promptly on caller abort', async () => {
+    const local = {
+      origin: 'http://127.0.0.1:43211',
+      baseURL: 'http://127.0.0.1:43211/v1',
+      adminUsername: 'shared-timeout-user',
+      adminPassword: crypto.randomBytes(8).toString('hex')
+    };
+    let logins = 0;
+    const fetchFn = async url => {
+      if (url.includes('/api/auth/login')) {
+        logins++;
+        await new Promise(r => setTimeout(r, 120));
+        return new Response('{}', { headers: { 'Set-Cookie': 'aistudio_admin=shared-ok; Path=/' } });
+      }
+      return Response.json({ ok: true });
+    };
+
+    const shortCaller = studioAdmin(local, 'GET', '/api/a', null, { fetchFn, timeoutMs: 40 });
+    const fullCaller = studioAdmin(local, 'GET', '/api/b', null, { fetchFn, timeoutMs: 5000 });
+    await assert.rejects(shortCaller, /TimeoutError|aborted|timed out/i);
+    assert.deepEqual(await fullCaller, { ok: true }, 'peer caller must succeed even when tight caller timed out');
+    assert.equal(logins, 1);
+
+    // Caller abort wakes immediately even if /api/auth/login hangs
+    const local2 = { ...local, adminUsername: 'abort-wakeup-user' };
+    let releaseHungLogin;
+    const hungFetch = async url => {
+      if (url.includes('/api/auth/login')) {
+        await new Promise(resolve => { releaseHungLogin = resolve; });
+        return new Response('{}', { headers: { 'Set-Cookie': 'aistudio_admin=late; Path=/' } });
+      }
+      return Response.json({ ok: true });
+    };
+    const ctrl = new AbortController();
+    const t0 = Date.now();
+    const pending = studioAdmin(local2, 'GET', '/api/a', null, { fetchFn: hungFetch, signal: ctrl.signal, timeoutMs: 10000 });
+    setTimeout(() => ctrl.abort(new Error('immediate caller abort')), 20);
+    await assert.rejects(pending, /immediate caller abort/);
+    assert.ok(Date.now() - t0 < 1000, 'caller abort must not wait for 10s shared login timeout');
+    releaseHungLogin?.();
+  });
+
+  it('readyStudio does not misclassify stale STOPPED status after an unresponsive post-start poll', { timeout: 5000 }, async () => {
+    const dataDir = path.join(dir, 'ready-polled-flag');
+    ensureStudioConfig(dataDir, '', { port: 2048 });
+    const bin = path.join(dataDir, 'package', process.platform === 'win32' ? 'aistudio2api.exe' : 'aistudio2api');
+    fs.mkdirSync(path.dirname(bin), { recursive: true });
+    fs.writeFileSync(bin, 'stand-in', { mode: 0o755 });
+    if (process.platform === 'win32') fs.writeFileSync(path.join(dataDir, 'aistudio2api.exe'), 'stand-in');
+
+    let statusCall = 0;
+    let accountsCall = 0;
+    const fetchFn = async url => {
+      if (url.includes('/api/auth/login')) return new Response('{}', { headers: { 'Set-Cookie': 'aistudio_admin=polled; Path=/' } });
+      if (url.includes('/api/control/start')) return Response.json({ ok: true });
+      if (url.includes('/api/accounts')) {
+        accountsCall++;
+        // Initial read shows a serving account (so control/start proceeds); subsequent read fails transiently
+        if (accountsCall === 1) return Response.json({ accounts: [{ id: 'a@example.com', enabled: true, state: 'ready' }] });
+        return new Response('unavailable', { status: 503 });
+      }
+      if (url.includes('/api/status')) {
+        statusCall++;
+        if (statusCall === 1) {
+          return Response.json({
+            version: STUDIO_VERSION, running: false, ready: false, state: 'STOPPED',
+            accounts: { total: 1, ready: 0, busy: 0, cooldown: 0, auth_required: 0 }
+          });
+        }
+        if (statusCall === 2) {
+          // Immediate post-start poll is transiently unresponsive (500)
+          return new Response('starting up', { status: 500 });
+        }
+        return Response.json({
+          version: STUDIO_VERSION, running: true, ready: true, state: 'RUNNING',
+          accounts: { total: 1, ready: 1, busy: 0, cooldown: 0, auth_required: 0 }
+        });
+      }
+      return Response.json({ object: 'list', data: [] });
+    };
+
+    const local = await ensureStudio({ dataDir, fetchFn, generationTimeoutMs: 5000 });
+    assert.equal(studioAccountsDisabled(local), false, 'unresponsive post-start poll must not misclassify stale STOPPED as disabled');
+    assert.equal(statusCall, 3);
+  });
+});
+
+

@@ -6,7 +6,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { ensureStudio, ensureStudioConfig, localStudio, stopStudio, computeFileHash } from '../lib/studio-native.mjs';
-import { processAlive, processExists, setProcRoot, zombie } from '../lib/proc.mjs';
+import {
+  processAlive,
+  processExists,
+  setProcRoot,
+  zombie,
+  isLoopbackHost,
+  isContainerHost,
+  isLocalHTTPHost,
+  isLoopbackProxy
+} from '../lib/proc.mjs';
 import { STUDIO_VERSION, PINNED_ARCHIVES } from './helpers/studio-legacy.mjs';
 
 // In a container without an init, an exited aistudio2api whose parent (the plugin host)
@@ -53,11 +62,63 @@ describe('a zombie AI Studio process has exited', () => {
     fakeStat(procDir, process.pid, 'S', 'a) Z (b');
     assert.equal(zombie(process.pid), false);
     assert.equal(processAlive(process.pid), true);
+    // Malformed /proc/<pid>/stat without a closing ')' must never match Z/X from offset 0.
+    fs.writeFileSync(path.join(procDir, String(process.pid), 'stat'), 'Z 1 2 3\n');
+    assert.equal(zombie(process.pid), false);
+    fs.writeFileSync(path.join(procDir, String(process.pid), 'stat'), 'X\n');
+    assert.equal(zombie(process.pid), false);
+    fs.writeFileSync(path.join(procDir, String(process.pid), 'stat'), '');
+    assert.equal(zombie(process.pid), false);
     // No /proc entry (macOS, Windows, an unreadable tree) is not evidence of exit.
     fs.rmSync(procDir, { recursive: true, force: true });
     assert.equal(zombie(process.pid), false);
     assert.equal(processAlive(process.pid), true);
     assert.equal(processAlive(2 ** 22 + 12345), false);
+  });
+
+  it('short-circuits default /proc reads off Linux while still honoring setProcRoot', t => {
+    const origDesc = Object.getOwnPropertyDescriptor(process, 'platform');
+    const origRead = fs.readFileSync;
+    let procReads = 0;
+    const readMock = t.mock.method(fs, 'readFileSync', (file, ...args) => {
+      if (String(file).includes('/stat')) procReads++;
+      return origRead(file, ...args);
+    });
+    try {
+      Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+      setProcRoot();
+      assert.equal(zombie(process.pid), false);
+      assert.equal(procReads, 0, 'default /proc must not be probed off Linux');
+
+      setProcRoot(procDir);
+      fakeStat(procDir, process.pid, 'Z');
+      assert.equal(zombie(process.pid), true);
+      assert.equal(procReads, 1, 'setProcRoot override must still work off Linux');
+    } finally {
+      readMock.mock.restore();
+      Object.defineProperty(process, 'platform', origDesc);
+    }
+  });
+
+  it('rejects bare dot-prefixes and empty subdomain labels in loopback and container host checks', () => {
+    for (const bad of ['.localhost', '..localhost', '.sub.localhost', 'sub..localhost', '[.localhost]']) {
+      assert.equal(isLoopbackHost(bad), false, `expected isLoopbackHost(${JSON.stringify(bad)}) === false`);
+      assert.equal(isLocalHTTPHost(bad), false, `expected isLocalHTTPHost(${JSON.stringify(bad)}) === false`);
+    }
+    for (const good of ['localhost', 'localhost.', 'sub.localhost', 'a.b.localhost', '127.0.0.1', '127.1.2.3', '::1', '[::1]', '::ffff:127.0.0.1', '::ffff:7f00:1']) {
+      assert.equal(isLoopbackHost(good), true, `expected isLoopbackHost(${JSON.stringify(good)}) === true`);
+      assert.equal(isLocalHTTPHost(good), true, `expected isLocalHTTPHost(${JSON.stringify(good)}) === true`);
+    }
+    for (const bad of ['.docker.internal', '..docker.internal', '.host.docker.internal', 'host..docker.internal', '.containers.internal', '.host.containers.internal']) {
+      assert.equal(isContainerHost(bad), false, `expected isContainerHost(${JSON.stringify(bad)}) === false`);
+      assert.equal(isLocalHTTPHost(bad), false, `expected isLocalHTTPHost(${JSON.stringify(bad)}) === false`);
+    }
+    for (const good of ['host.docker.internal', 'gateway.docker.internal', 'a.b.docker.internal', 'host.containers.internal', 'host.lima.internal', 'docker.for.mac.host.internal']) {
+      assert.equal(isContainerHost(good), true, `expected isContainerHost(${JSON.stringify(good)}) === true`);
+      assert.equal(isLocalHTTPHost(good), true, `expected isLocalHTTPHost(${JSON.stringify(good)}) === true`);
+    }
+    assert.equal(isLoopbackProxy('http://.localhost:7890'), false);
+    assert.equal(isLoopbackProxy('http://sub.localhost:7890'), true);
   });
 
   it('stop and the next start treat it as gone', { skip: process.platform === 'win32' && 'no /proc or zombies on Windows' }, async () => {

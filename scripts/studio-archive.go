@@ -38,7 +38,7 @@ func pack() error {
 		mode int64
 	}{
 		{"LICENSE", license, 0644},
-		{"README-MAGPIE.txt", []byte("AIStudio2API, managed by magpie-gemini-web.\nOnline updates are disabled. Upgrade through the Magpie plugin.\nSource and build instructions: https://github.com/BUKOWSKIREAL/magpie-gemini-web\n"), 0644},
+		{"README-MAGPIE.txt", []byte("AIStudio2API, managed by magpie-gemini-web.\nOnline updates are disabled. Upgrade through the Magpie plugin.\nSource and build instructions: https://github.com/501NoClue/magpie-gemini-web\n"), 0644},
 		{filepath.Base(os.Args[2]), binary, 0755},
 	}
 	file, err := os.Create(os.Args[1])

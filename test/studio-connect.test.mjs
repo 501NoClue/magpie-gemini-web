@@ -4,7 +4,59 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import vm from 'node:vm';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { EventEmitter } from 'node:events';
 import { openStudioConnect } from '../lib/studio-connect.mjs';
+import { proxyRequest, proxyUpgrade } from '../lib/studio/connect-proxy.mjs';
+
+let httpUpgradeSupport;
+function supportsHttpUpgrade() {
+  if (httpUpgradeSupport) return httpUpgradeSupport;
+  httpUpgradeSupport = (async () => {
+    const probe = http.createServer((_req, res) => res.end());
+    let failFast;
+    probe.on('upgrade', (_req, socket) => {
+      // Older Bun (< 1.3) passes a stub fakeSocket with an empty _write() {} on node:http upgrade.
+      if (typeof socket._write === 'function' && /^\s*_write\([^)]*\)\s*\{\s*\}\s*$/.test(socket._write.toString())) {
+        socket.destroy();
+        failFast?.();
+        return;
+      }
+      socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nok');
+      socket.on('end', () => socket.destroy());
+    });
+    await new Promise(resolve => probe.listen(0, '127.0.0.1', resolve));
+    probe.unref();
+    const port = probe.address().port;
+    const ok = await new Promise(resolve => {
+      let settled = false;
+      const done = value => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        req.destroy();
+        resolve(value);
+      };
+      failFast = () => done(false);
+      const timer = setTimeout(() => done(false), 500);
+      const req = http.request({
+        hostname: '127.0.0.1', port, path: '/',
+        headers: {
+          Connection: 'Upgrade', Upgrade: 'websocket',
+          'Sec-WebSocket-Key': crypto.randomBytes(16).toString('base64'),
+          'Sec-WebSocket-Version': '13'
+        }
+      });
+      req.on('upgrade', (_res, sock) => { sock.destroy(); done(true); });
+      req.on('response', res => { res.resume(); done(false); });
+      req.on('error', () => done(false));
+      req.end();
+    });
+    probe.closeAllConnections?.();
+    await new Promise(resolve => probe.close(resolve));
+    return ok;
+  })();
+  return httpUpgradeSupport;
+}
 
 async function within(promise) {
   let timer;
@@ -293,6 +345,7 @@ describe('Automatic upstream sign-in', () => {
       if (req.url === '/api/events') {
         res.writeHead(200, { 'Content-Type': 'text/event-stream' });
         res.write('data: hello\n\n');
+        req.on('close', () => { if (!res.writableEnded) res.end(); });
         return;
       }
       const chunks = [];
@@ -311,6 +364,7 @@ describe('Automatic upstream sign-in', () => {
       socket.on('end', () => socket.destroy());
     });
     await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+    upstream.unref();
     const upstreamOrigin = `http://127.0.0.1:${upstream.address().port}`;
     const local = { origin: upstreamOrigin, apiKey: 'never-expose-key', adminUsername: 'u', adminPassword: 'p' };
     const page = await openStudioConnect({
@@ -378,33 +432,41 @@ describe('Automatic upstream sign-in', () => {
       assert.equal(rewritten.status, 302);
       assert.equal(rewritten.headers.get('location'), `${pageOrigin}/assets/app.js`);
       const events = await new Promise((resolve, reject) => {
+        let settled = false;
         const req = http.get(pageOrigin + '/api/events', res => {
-          res.once('data', chunk => { res.destroy(); resolve(chunk.toString()); });
+          res.once('data', chunk => {
+            settled = true;
+            req.destroy();
+            res.destroy();
+            resolve(chunk.toString());
+          });
         });
-        req.on('error', reject);
+        req.on('error', err => { if (!settled) reject(err); });
       });
       assert.match(events, /data: hello/);
-      const view = await new Promise((resolve, reject) => {
-        const target = new URL('/api/login-view/abc123', pageOrigin);
-        const req = http.request({
-          hostname: target.hostname, port: target.port, path: target.pathname,
-          headers: {
-            Connection: 'Upgrade', Upgrade: 'websocket', Origin: pageOrigin, Host: target.host,
-            'Sec-WebSocket-Key': crypto.randomBytes(16).toString('base64'), 'Sec-WebSocket-Version': '13'
-          }
+      if (await supportsHttpUpgrade()) {
+        const view = await new Promise((resolve, reject) => {
+          const target = new URL('/api/login-view/abc123', pageOrigin);
+          const req = http.request({
+            hostname: target.hostname, port: target.port, path: target.pathname,
+            headers: {
+              Connection: 'Upgrade', Upgrade: 'websocket', Origin: pageOrigin, Host: target.host,
+              'Sec-WebSocket-Key': crypto.randomBytes(16).toString('base64'), 'Sec-WebSocket-Version': '13'
+            }
+          });
+          req.on('upgrade', (res, socket, head) => {
+            const chunks = [head];
+            const finish = () => { socket.destroy(); resolve(Buffer.concat(chunks).toString()); };
+            if (head.includes('ready')) finish();
+            else socket.once('data', chunk => { chunks.push(chunk); finish(); });
+          });
+          req.on('error', reject);
+          req.end();
         });
-        req.on('upgrade', (res, socket, head) => {
-          const chunks = [head];
-          const finish = () => { socket.destroy(); resolve(Buffer.concat(chunks).toString()); };
-          if (head.includes('ready')) finish();
-          else socket.once('data', chunk => { chunks.push(chunk); finish(); });
-        });
-        req.on('error', reject);
-        req.end();
-      });
-      assert.match(view, /ready/);
-      assert.equal(seen.at(-1).upgrade, '/api/login-view/abc123');
-      assert.equal(seen.at(-1).origin, upstreamOrigin);
+        assert.match(view, /ready/);
+        assert.equal(seen.at(-1).upgrade, '/api/login-view/abc123');
+        assert.equal(seen.at(-1).origin, upstreamOrigin);
+      }
       const upgrades = seen.filter(hit => hit.upgrade).length;
       const denied = await new Promise(resolve => {
         const target = new URL(pageOrigin);
@@ -432,6 +494,7 @@ describe('Automatic upstream sign-in', () => {
       assert.equal(blockedHost, 404);
     } finally {
       page.close();
+      upstream.closeAllConnections?.();
       await new Promise(resolve => upstream.close(resolve));
     }
   });
@@ -440,6 +503,7 @@ describe('Automatic upstream sign-in', () => {
     async function start(marker) {
       const upstream = http.createServer((req, res) => { res.end(`${marker} ${req.url}`); });
       await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+      upstream.unref();
       const origin = `http://127.0.0.1:${upstream.address().port}`;
       const page = await openStudioConnect({
         prepare: async () => ({ origin, apiKey: 'k', adminUsername: marker, adminPassword: 'p' }),
@@ -466,6 +530,8 @@ describe('Automatic upstream sign-in', () => {
     } finally {
       a.page.close();
       b.page.close();
+      a.upstream.closeAllConnections?.();
+      b.upstream.closeAllConnections?.();
       await new Promise(resolve => a.upstream.close(resolve));
       await new Promise(resolve => b.upstream.close(resolve));
     }
@@ -478,6 +544,222 @@ describe('Automatic upstream sign-in', () => {
         await assert.rejects(f.page.start(), /download failed|本机/);
         assert.equal((await f.status()).done, true);
       } finally { f.page.close(); }
+    }
+  });
+
+  it('cancels tasks only once when closed before sign-in ends', async () => {
+    const f = await fixture({ pollMs: 60000 });
+    try {
+      const { result, client } = await f.start();
+      f.setTasks([{ ...completed(client), id: 'active-task', state: 'running' }]);
+      await f.page.close();
+      await assert.rejects(result, /已关闭/);
+      const deletes = f.requests.filter(r => r.method === 'DELETE');
+      assert.deepEqual(deletes.map(r => r.path), ['/api/accounts/tasks/active-task']);
+    } finally { await f.page.close(); }
+  });
+
+  it('closes mounted legacy flow on timeout and rejects post-timeout selection', async () => {
+    const f = await fixture({ legacy: true, deadline: Date.now() + 90 });
+    try {
+      const { result, url } = await f.start();
+      f.setAccounts([ready]);
+      await assert.rejects(within(result), /10 分钟/);
+      const late = await fetch(url + '/select', {
+        method: 'POST',
+        headers: { Origin: new URL(url).origin, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: ready.id })
+      });
+      assert.equal(late.status, 410);
+      const state = await (await fetch(url + '/status')).json();
+      assert.equal(state.done, true);
+      assert.match(state.error, /10 分钟/);
+    } finally { await f.page.close(); }
+  });
+
+  it('destroys mid-stream proxied responses on upstream disconnect instead of appending JSON', async () => {
+    let releaseAbort;
+    const upstream = http.createServer((req, res) => {
+      if (req.url === '/api/events') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write('data: first\n\n');
+        releaseAbort = () => res.socket.destroy();
+        return;
+      }
+      res.end('ok');
+    });
+    await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+    upstream.unref();
+    const upstreamOrigin = `http://127.0.0.1:${upstream.address().port}`;
+    const page = await openStudioConnect({
+      prepare: async () => ({ origin: upstreamOrigin, apiKey: 'k', adminUsername: 'u', adminPassword: 'p' }),
+      deadline: Date.now() + 10000, pollMs: 60000,
+      fetchFn: async (url) => {
+        const p = new URL(url).pathname;
+        if (p === '/api/auth/login') return new Response('{}', { headers: { 'Content-Type': 'application/json', 'Set-Cookie': 'aistudio_admin=test-session; Path=/api; HttpOnly' } });
+        if (p === '/api/accounts/tasks') return Response.json({ tasks: [], magpie_signin: 1 });
+        return Response.json({ accounts: [] });
+      }
+    });
+    const pageOrigin = new URL(page.url).origin;
+    try {
+      page.start().catch(() => {});
+      for (let i = 0; i < 20; i++) {
+        if ((await (await fetch(page.url + '/status')).json()).ready) break;
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      const received = await new Promise((resolve, reject) => {
+        const chunks = [];
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          resolve(Buffer.concat(chunks).toString('utf8'));
+        };
+        const req = http.get(pageOrigin + '/api/events', res => {
+          res.on('data', chunk => {
+            chunks.push(chunk);
+            if (releaseAbort) { const fn = releaseAbort; releaseAbort = null; fn(); }
+          });
+          res.on('end', finish);
+          res.on('close', finish);
+          res.on('error', finish);
+        });
+        req.on('error', () => finish());
+        req.setTimeout(2000, () => { req.destroy(); reject(new Error('stream close timed out')); });
+      });
+      assert.match(received, /data: first/);
+      assert.doesNotMatch(received, /\{"error":/);
+    } finally {
+      await page.close();
+      upstream.closeAllConnections?.();
+      await new Promise(resolve => upstream.close(resolve));
+    }
+  });
+
+  it('handles proxyUpgrade missing origin and early client disconnect without crashing or writing 101', async () => {
+    const mockSocket = () => {
+      const sock = new EventEmitter();
+      sock.destroyed = false;
+      sock.writes = [];
+      sock.write = chunk => { sock.writes.push(String(chunk)); return true; };
+      sock.pipe = () => sock;
+      sock.destroy = () => {
+        if (sock.destroyed) return;
+        sock.destroyed = true;
+        sock.emit('close');
+      };
+      return sock;
+    };
+
+    // Missing origin must destroy socket cleanly instead of throwing TypeError from new URL().
+    const noOriginSock = mockSocket();
+    await proxyUpgrade(
+      { url: '/api/login-view/abc', headers: { host: '127.0.0.1:1', origin: 'http://127.0.0.1:1', 'sec-websocket-key': 'k' } },
+      noOriginSock,
+      Buffer.alloc(0),
+      { origin: '', originHost: '', target: new URL('http://127.0.0.1:2') }
+    );
+    assert.equal(noOriginSock.destroyed, true);
+    assert.deepEqual(noOriginSock.writes, []);
+
+    // Client disconnect / error during upstream handshake must abort upstream cleanly and never write 101.
+    let upstreamHit, upstreamClosed;
+    const hitPromise = new Promise(resolve => { upstreamHit = resolve; });
+    const closedPromise = new Promise(resolve => { upstreamClosed = resolve; });
+    const slowUpstream = http.createServer((_req, res) => res.end());
+    slowUpstream.on('upgrade', (_req, upSock) => {
+      upstreamHit();
+      upSock.on('close', upstreamClosed);
+      upSock.on('end', () => upSock.destroy());
+    });
+    await new Promise(resolve => slowUpstream.listen(0, '127.0.0.1', resolve));
+    slowUpstream.unref();
+    try {
+      const port = slowUpstream.address().port;
+      const clientSock = mockSocket();
+      const upgrading = proxyUpgrade(
+        {
+          url: '/api/login-view/session1',
+          headers: { host: '127.0.0.1:9999', origin: 'http://127.0.0.1:9999', 'sec-websocket-key': crypto.randomBytes(16).toString('base64') }
+        },
+        clientSock,
+        Buffer.alloc(0),
+        { origin: 'http://127.0.0.1:9999', originHost: '127.0.0.1:9999', target: new URL(`http://127.0.0.1:${port}`) }
+      );
+      await within(hitPromise);
+      // Emit error then destroy while upstream handshake is still pending.
+      clientSock.emit('error', new Error('client reset'));
+      clientSock.destroy();
+      await within(upgrading);
+      await within(closedPromise);
+      assert.deepEqual(clientSock.writes, []);
+    } finally {
+      slowUpstream.closeAllConnections?.();
+      await new Promise(resolve => slowUpstream.close(resolve));
+    }
+  });
+
+  it('settles proxyRequest with 502 and tears down proxyUpgrade on upstream header timeout', async () => {
+    const hangingUpstream = http.createServer(() => {
+      // Intentionally never write headers to trigger upstream timeout.
+    });
+    hangingUpstream.on('upgrade', (_req, upSock) => {
+      upSock.on('end', () => upSock.destroy());
+      // Intentionally never send HTTP 101 to trigger upgrade timeout.
+    });
+    await new Promise(resolve => hangingUpstream.listen(0, '127.0.0.1', resolve));
+    hangingUpstream.unref();
+    const target = new URL(`http://127.0.0.1:${hangingUpstream.address().port}`);
+
+    let proxyOrigin = '';
+    const proxyServer = http.createServer((req, res) => {
+      proxyRequest(req, res, {
+        origin: proxyOrigin,
+        target,
+        adminDown: 'admin timed out',
+        timeoutMs: 60
+      }).catch(() => { if (!res.destroyed) res.destroy(); });
+    });
+    await new Promise(resolve => proxyServer.listen(0, '127.0.0.1', resolve));
+    proxyServer.unref();
+    proxyOrigin = `http://127.0.0.1:${proxyServer.address().port}`;
+
+    try {
+      const response = await within(fetch(proxyOrigin + '/api/slow'));
+      assert.equal(response.status, 502);
+      assert.deepEqual(await response.json(), { error: 'admin timed out' });
+
+      const clientSock = new EventEmitter();
+      clientSock.destroyed = false;
+      clientSock.writes = [];
+      clientSock.write = chunk => { clientSock.writes.push(String(chunk)); return true; };
+      clientSock.pipe = () => clientSock;
+      clientSock.destroy = () => {
+        if (clientSock.destroyed) return;
+        clientSock.destroyed = true;
+        clientSock.emit('close');
+      };
+      await within(proxyUpgrade(
+        {
+          url: '/api/login-view/timeout-check',
+          headers: {
+            host: new URL(proxyOrigin).host,
+            origin: proxyOrigin,
+            'sec-websocket-key': crypto.randomBytes(16).toString('base64')
+          }
+        },
+        clientSock,
+        Buffer.alloc(0),
+        { origin: proxyOrigin, originHost: new URL(proxyOrigin).host, target, timeoutMs: 60 }
+      ));
+      assert.equal(clientSock.destroyed, true);
+      assert.deepEqual(clientSock.writes, []);
+    } finally {
+      proxyServer.closeAllConnections?.();
+      hangingUpstream.closeAllConnections?.();
+      await new Promise(resolve => proxyServer.close(resolve));
+      await new Promise(resolve => hangingUpstream.close(resolve));
     }
   });
 });

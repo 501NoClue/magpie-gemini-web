@@ -4,11 +4,17 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
-      - 'lib/native.mjs'
+      - 'lib/native*.mjs'
+      - 'lib/shared/**/*.mjs'
+      - 'lib/proc.mjs'
+      - 'lib/setup.mjs'
+      - 'lib/proxy-recovery.mjs'
       - 'lib/backend-release.json'
       - 'patches/**'
       - 'scripts/backend*.mjs'
       - 'test/backend-release.test.mjs'
+      - 'test/native.test.mjs'
+      - 'test/shared-utils.test.mjs'
       - '.github/workflows/backend.yml'
 
 permissions:

@@ -529,4 +529,415 @@ describe('Automatic & Manual Cleanup of Downloaded Assets', () => {
       /Cannot stop unknown or foreign process/
     );
   });
+
+  it('9. isPluginInMagpie matches local .tgz tarballs, remote .tgz URLs, and plugin entry files (Issue #125)', () => {
+    const magpieDir = path.join(tmpRoot, 'magpie-tgz');
+    fs.mkdirSync(magpieDir, { recursive: true });
+    const otherRoot = path.join(tmpRoot, 'other-root-tgz');
+
+    // Local versioned and unversioned .tgz tarballs
+    const versionedTgz = path.join(tmpRoot, 'magpie-gemini-web-0.21.8.tgz');
+    const plainTgz = path.join(tmpRoot, 'magpie-gemini-web.tgz');
+    const otherTgz = path.join(tmpRoot, 'other-plugin-1.0.0.tgz');
+    fs.writeFileSync(versionedTgz, 'fake-tgz');
+    fs.writeFileSync(plainTgz, 'fake-tgz');
+    fs.writeFileSync(otherTgz, 'fake-tgz');
+
+    fs.writeFileSync(path.join(magpieDir, 'plugins.json'), JSON.stringify({
+      plugins: [{ spec: versionedTgz }]
+    }));
+    assert.equal(isPluginInMagpie(magpieDir, { pluginRoot: otherRoot }), true, 'versioned local .tgz must match');
+
+    fs.writeFileSync(path.join(magpieDir, 'plugins.json'), JSON.stringify({
+      plugins: [{ spec: plainTgz }]
+    }));
+    assert.equal(isPluginInMagpie(magpieDir, { pluginRoot: otherRoot }), true, 'unversioned local .tgz must match');
+
+    fs.writeFileSync(path.join(magpieDir, 'plugins.json'), JSON.stringify({
+      plugins: [{ spec: `file://${versionedTgz}` }]
+    }));
+    assert.equal(isPluginInMagpie(magpieDir, { pluginRoot: otherRoot }), true, 'file:// .tgz URL must match');
+
+    fs.writeFileSync(path.join(magpieDir, 'plugins.json'), JSON.stringify({
+      plugins: [{ spec: 'https://github.com/501NoClue/magpie-gemini-web/releases/download/v0.21.8/magpie-gemini-web-0.21.8.tgz' }]
+    }));
+    assert.equal(isPluginInMagpie(magpieDir, { pluginRoot: otherRoot }), true, 'remote release .tgz URL must match');
+
+    // Deleted post-install local .tgz matching magpie-gemini-web must still return true
+    fs.writeFileSync(path.join(magpieDir, 'plugins.json'), JSON.stringify({
+      plugins: [{ spec: path.join(tmpRoot, 'deleted-downloads', 'magpie-gemini-web-0.21.8.tgz') }]
+    }));
+    assert.equal(isPluginInMagpie(magpieDir, { pluginRoot: otherRoot }), true, 'deleted post-install matching .tgz must still match');
+
+    fs.writeFileSync(path.join(magpieDir, 'plugins.json'), JSON.stringify({
+      plugins: [{ spec: path.join(tmpRoot, 'deleted-downloads', 'magpie-gemini-web.tgz') }]
+    }));
+    assert.equal(isPluginInMagpie(magpieDir, { pluginRoot: otherRoot }), true, 'deleted post-install unversioned .tgz must still match');
+
+    // Non-matching missing .tgz and unrelated .tgz must not match
+    fs.writeFileSync(path.join(magpieDir, 'plugins.json'), JSON.stringify({
+      plugins: [{ spec: path.join(tmpRoot, 'missing-magpie-gemini-web-0.21.8.tgz') }]
+    }));
+    assert.equal(isPluginInMagpie(magpieDir, { pluginRoot: otherRoot }), false, 'non-matching missing local .tgz must not match');
+
+    fs.writeFileSync(path.join(magpieDir, 'plugins.json'), JSON.stringify({
+      plugins: [{ spec: path.join(tmpRoot, 'deleted-downloads', 'other-pkg.tgz') }]
+    }));
+    assert.equal(isPluginInMagpie(magpieDir, { pluginRoot: otherRoot }), false, 'missing unrelated .tgz must not match');
+
+    fs.writeFileSync(path.join(magpieDir, 'plugins.json'), JSON.stringify({
+      plugins: [{ spec: otherTgz }]
+    }));
+    assert.equal(isPluginInMagpie(magpieDir, { pluginRoot: otherRoot }), false, 'unrelated .tgz must not match');
+
+    // Local file path pointing to .../magpie-gemini-web/index.mjs
+    const localCheckout = path.join(tmpRoot, 'local-file-checkout');
+    fs.mkdirSync(localCheckout, { recursive: true });
+    fs.writeFileSync(path.join(localCheckout, 'package.json'), JSON.stringify({ name: 'magpie-gemini-web' }));
+    const entryFile = path.join(localCheckout, 'index.mjs');
+    fs.writeFileSync(entryFile, 'export default {};\n');
+
+    fs.writeFileSync(path.join(magpieDir, 'plugins.json'), JSON.stringify({
+      plugins: [{ spec: entryFile }]
+    }));
+    assert.equal(isPluginInMagpie(magpieDir, { pluginRoot: otherRoot }), true, 'plugin entry index.mjs must match');
+
+    // Unrelated .tgz sitting inside plugin checkout must not match
+    const foreignTgzInside = path.join(localCheckout, 'unrelated-1.0.0.tgz');
+    fs.writeFileSync(foreignTgzInside, 'fake');
+    fs.writeFileSync(path.join(magpieDir, 'plugins.json'), JSON.stringify({
+      plugins: [{ spec: foreignTgzInside }]
+    }));
+    assert.equal(isPluginInMagpie(magpieDir, { pluginRoot: otherRoot }), false, 'unrelated .tgz inside plugin dir must not match');
+
+    // Unrelated local index.mjs must not match
+    const otherCheckout = path.join(tmpRoot, 'other-plugin-checkout');
+    fs.mkdirSync(otherCheckout, { recursive: true });
+    fs.writeFileSync(path.join(otherCheckout, 'package.json'), JSON.stringify({ name: 'other-plugin' }));
+    const otherEntry = path.join(otherCheckout, 'index.mjs');
+    fs.writeFileSync(otherEntry, 'export default {};\n');
+    fs.writeFileSync(path.join(magpieDir, 'plugins.json'), JSON.stringify({
+      plugins: [{ spec: otherEntry }]
+    }));
+    assert.equal(isPluginInMagpie(magpieDir, { pluginRoot: otherRoot }), false, 'unrelated index.mjs must not match');
+  });
+
+  it('10. transient plugins.json removal restored within debounce window does NOT delete assets (Issue #125)', async () => {
+    const magpieDir = path.join(tmpRoot, 'magpie-debounce');
+    const studioDir = path.join(tmpRoot, 'studio-debounce');
+    const webDir = path.join(tmpRoot, 'web-debounce');
+    const pidFile = path.join(tmpRoot, 'watcher-debounce.pid');
+
+    fs.mkdirSync(magpieDir, { recursive: true });
+    const pluginsPath = path.join(magpieDir, 'plugins.json');
+    fs.writeFileSync(pluginsPath, JSON.stringify({ plugins: [{ spec: 'magpie-gemini-web' }] }));
+
+    await configureStudio(studioDir);
+    fs.mkdirSync(path.join(studioDir, 'package'), { recursive: true });
+    fs.writeFileSync(path.join(studioDir, 'package', process.platform === 'win32' ? 'aistudio2api.exe' : 'aistudio2api'), 'bin');
+    fs.mkdirSync(path.join(webDir, 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(webDir, 'bin', process.platform === 'win32' ? 'gemini-web2api-go.exe' : 'gemini-web2api-go'), 'web-bin');
+    fs.writeFileSync(path.join(webDir, 'config.json'), JSON.stringify({ host: '127.0.0.1', port: await freePort() }));
+    fs.writeFileSync(path.join(webDir, 'secrets.json'), JSON.stringify({ apiKey: 'gw_deb', adminToken: 'adm_deb' }));
+
+    const watcher = ensureDetachedWatcher({
+      magpieDir,
+      studioDir,
+      webDir,
+      pidFile,
+      pollMs: 60,
+      confirmDelayMs: 450,
+      spawnFn: spawnWatcher
+    });
+    assert.ok(watcher?.pid, 'detached watcher must spawn');
+
+    try {
+      // Wait for watcher to enter poll loop
+      await sleep(120);
+
+      // Simulate transient removal during plugin update, then restore well before 450ms confirmDelayMs
+      fs.writeFileSync(pluginsPath, JSON.stringify({ plugins: [] }));
+      await sleep(120);
+      fs.writeFileSync(pluginsPath, JSON.stringify({ plugins: [{ spec: 'magpie-gemini-web@0.21.8' }] }));
+
+      // Wait past the confirmation delay and verify assets survive untouched
+      await sleep(650);
+      assert.equal(hasStudioAssets(studioDir), true, 'transient rewrite must not delete Studio assets');
+      assert.equal(hasBackendAssets(webDir), true, 'transient rewrite must not delete Web assets');
+
+      // Now remove permanently and confirm cleanup still succeeds after debounce
+      fs.writeFileSync(pluginsPath, JSON.stringify({ plugins: [] }));
+      const deadline = Date.now() + 15000;
+      while (Date.now() < deadline && (hasStudioAssets(studioDir) || hasBackendAssets(webDir))) {
+        await sleep(80);
+      }
+      assert.equal(hasStudioAssets(studioDir), false, 'confirmed removal must clean Studio assets');
+      assert.equal(hasBackendAssets(webDir), false, 'confirmed removal must clean Web assets');
+    } finally {
+      fs.rmSync(pidFile, { force: true });
+    }
+  });
+
+  it('11. stale watcher PID file with mismatched start time (PID reuse) or unrelated legacy PID is not treated as live', async () => {
+    const magpieDir = path.join(tmpRoot, 'magpie-pid-reuse');
+    const studioDir = path.join(tmpRoot, 'studio-pid-reuse');
+    const webDir = path.join(tmpRoot, 'web-pid-reuse');
+    const pidFile = path.join(tmpRoot, 'watcher-pid-reuse.pid');
+
+    fs.mkdirSync(magpieDir, { recursive: true });
+    fs.writeFileSync(path.join(magpieDir, 'plugins.json'), JSON.stringify({ plugins: [{ spec: 'magpie-gemini-web' }] }));
+    fs.mkdirSync(path.join(webDir, 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(webDir, 'bin', process.platform === 'win32' ? 'gemini-web2api-go.exe' : 'gemini-web2api-go'), 'web-bin');
+
+    const unrelated = spawn(process.execPath, ['-e', 'process.send("ready"); setInterval(() => {}, 1000)'], {
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc']
+    });
+    const exited = new Promise(resolve => unrelated.on('exit', resolve));
+    await new Promise((resolve, reject) => {
+      unrelated.once('message', resolve);
+      unrelated.once('error', reject);
+    });
+
+    try {
+      // Case A: JSON PID record with mismatched started timestamp (simulates OS PID reuse)
+      fs.writeFileSync(pidFile, JSON.stringify({
+        pid: unrelated.pid,
+        started: 'stale-boot-id:1',
+        token: 'old-token'
+      }) + '\n', { mode: 0o600 });
+
+      let spawns = 0;
+      const resA = ensureDetachedWatcher({
+        magpieDir,
+        studioDir,
+        webDir,
+        pidFile,
+        pollMs: 100,
+        spawnFn: (...args) => {
+          spawns++;
+          return spawnWatcher(...args);
+        }
+      });
+      assert.equal(spawns, 1, 'mismatched started record must NOT be reused as a live watcher');
+      assert.equal(resA.reused, false);
+      assert.notEqual(resA.pid, unrelated.pid);
+
+      // Verify new PID file records JSON { pid, started, token } and subsequent call reuses it
+      const saved = JSON.parse(fs.readFileSync(pidFile, 'utf8'));
+      assert.equal(saved.pid, resA.pid);
+      assert.ok(typeof saved.token === 'string' && saved.token.length > 0);
+      const resReuse = ensureDetachedWatcher({
+        magpieDir,
+        studioDir,
+        webDir,
+        pidFile,
+        pollMs: 100,
+        spawnFn: () => {
+          throw new Error('should reuse verified live watcher');
+        }
+      });
+      assert.equal(resReuse.reused, true);
+      assert.equal(resReuse.pid, resA.pid);
+
+      // Case B: Legacy plain-integer PID file pointing at an unrelated live process
+      fs.writeFileSync(pidFile, `${unrelated.pid}\n`, { mode: 0o600 });
+      let spawnsB = 0;
+      const resB = ensureDetachedWatcher({
+        magpieDir,
+        studioDir,
+        webDir,
+        pidFile,
+        pollMs: 100,
+        spawnFn: (...args) => {
+          spawnsB++;
+          return spawnWatcher(...args);
+        }
+      });
+      assert.equal(spawnsB, 1, 'legacy plain-integer PID of unrelated process must NOT be treated as live watcher');
+      assert.equal(resB.reused, false);
+      assert.notEqual(resB.pid, unrelated.pid);
+    } finally {
+      fs.rmSync(pidFile, { force: true });
+      try { unrelated.kill('SIGKILL'); } catch {}
+      await exited;
+    }
+  });
+
+  it('12. ensureDetachedWatcher respects live cross-host claim lock and recovers stale dead-PID claim', () => {
+    const magpieDir = path.join(tmpRoot, 'magpie-claim');
+    const studioDir = path.join(tmpRoot, 'studio-claim');
+    const webDir = path.join(tmpRoot, 'web-claim');
+    const pidFile = path.join(tmpRoot, 'watcher-claim.pid');
+    const claimPath = `${pidFile}.claim`;
+
+    fs.mkdirSync(magpieDir, { recursive: true });
+    fs.writeFileSync(path.join(magpieDir, 'plugins.json'), JSON.stringify({ plugins: [{ spec: 'magpie-gemini-web' }] }));
+    fs.mkdirSync(path.join(webDir, 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(webDir, 'bin', process.platform === 'win32' ? 'gemini-web2api-go.exe' : 'gemini-web2api-go'), 'web-bin');
+
+    try {
+      // Fresh claim held by current live process prevents duplicate spawn
+      fs.writeFileSync(claimPath, JSON.stringify({ pid: process.pid, started: null, token: 'live-claim' }) + '\n', { mode: 0o600 });
+      let spawnCount = 0;
+      const blocked = ensureDetachedWatcher({
+        magpieDir,
+        studioDir,
+        webDir,
+        pidFile,
+        spawnFn: () => {
+          spawnCount++;
+          return { pid: 55555, on() {}, unref() {} };
+        }
+      });
+      assert.equal(spawnCount, 0, 'live claim must prevent concurrent duplicate watcher spawn');
+      assert.equal(blocked.reused, true);
+
+      // Dead-PID claim is reclaimed immediately and watcher spawns cleanly
+      fs.writeFileSync(claimPath, JSON.stringify({ pid: 999999, started: 'dead:1', token: 'dead-claim' }) + '\n', { mode: 0o600 });
+      const recovered = ensureDetachedWatcher({
+        magpieDir,
+        studioDir,
+        webDir,
+        pidFile,
+        processAliveFn: pid => pid === process.pid,
+        spawnFn: () => {
+          spawnCount++;
+          return { pid: 44444, on() {}, unref() {} };
+        }
+      });
+      assert.equal(spawnCount, 1, 'dead claim must be reclaimed');
+      assert.equal(recovered.reused, false);
+      assert.equal(recovered.pid, 44444);
+      assert.equal(fs.existsSync(claimPath), false, 'claim file must be released after spawn');
+    } finally {
+      fs.rmSync(claimPath, { force: true });
+      fs.rmSync(pidFile, { force: true });
+    }
+  });
+
+  it('13. detached watcher clamps pollMs <= 0 safely and exits cleanly on malformed MAGPIE_CLEANUP_CFG', async () => {
+    const magpieDir = path.join(tmpRoot, 'magpie-clamp');
+    const studioDir = path.join(tmpRoot, 'studio-clamp');
+    const webDir = path.join(tmpRoot, 'web-clamp');
+    const pidFile = path.join(tmpRoot, 'watcher-clamp.pid');
+
+    fs.mkdirSync(magpieDir, { recursive: true });
+    const pluginsPath = path.join(magpieDir, 'plugins.json');
+    fs.writeFileSync(pluginsPath, JSON.stringify({ plugins: [{ spec: 'magpie-gemini-web' }] }));
+    fs.mkdirSync(path.join(webDir, 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(webDir, 'bin', process.platform === 'win32' ? 'gemini-web2api-go.exe' : 'gemini-web2api-go'), 'web-bin');
+    fs.writeFileSync(path.join(webDir, 'config.json'), JSON.stringify({ host: '127.0.0.1', port: await freePort() }));
+    fs.writeFileSync(path.join(webDir, 'secrets.json'), JSON.stringify({ apiKey: 'gw_cl', adminToken: 'adm_cl' }));
+
+    // A) Malformed MAGPIE_CLEANUP_CFG must exit 0 cleanly without unhandled throw and clear pidFile if owned
+    const badPidFile = path.join(tmpRoot, 'bad-cfg.pid');
+    const badChild = spawn(process.execPath, [path.resolve('lib/cleanup-detached.cjs')], {
+      env: { ...process.env, MAGPIE_CLEANUP_CFG: '{not-json', MAGPIE_CLEANUP_PID_FILE: badPidFile },
+      stdio: 'pipe'
+    });
+    let stderr = '';
+    badChild.stderr.on('data', d => { stderr += d; });
+    const [badCode] = await once(badChild, 'exit');
+    assert.equal(badCode, 0, `malformed cfg should exit cleanly, stderr=${stderr}`);
+    assert.equal(stderr.trim(), '', 'malformed cfg should not print uncaught exception');
+
+    // B) pollMs <= 0 passed directly to detached worker is clamped >= 50ms and still cleans on uninstall
+    let passedCfg = null;
+    const watcher = ensureDetachedWatcher({
+      magpieDir,
+      studioDir,
+      webDir,
+      pidFile,
+      pollMs: -25,
+      confirmDelayMs: 120,
+      spawnFn: (cmd, args, opts) => {
+        passedCfg = JSON.parse(opts.env.MAGPIE_CLEANUP_CFG);
+        // Also pass raw 0 directly to worker to verify worker-side clamp as well
+        const rawEnv = {
+          ...opts.env,
+          MAGPIE_CLEANUP_CFG: JSON.stringify({ ...passedCfg, pollMs: 0 })
+        };
+        return spawnWatcher(cmd, args, { ...opts, env: rawEnv });
+      }
+    });
+    assert.ok(watcher?.pid);
+    assert.equal(passedCfg.pollMs, 50, 'ensureDetachedWatcher must clamp pollMs <= 0 to 50ms');
+
+    try {
+      await sleep(150);
+      assert.equal(hasBackendAssets(webDir), true, 'assets must remain while plugin is installed');
+
+      fs.writeFileSync(pluginsPath, JSON.stringify({ plugins: [] }));
+      const deadline = Date.now() + 15000;
+      while (Date.now() < deadline && hasBackendAssets(webDir)) {
+        await sleep(60);
+      }
+      assert.equal(hasBackendAssets(webDir), false, 'clamped watcher must clean assets after uninstall');
+    } finally {
+      fs.rmSync(pidFile, { force: true });
+      fs.rmSync(badPidFile, { force: true });
+    }
+  });
+
+  it('14. registerMagpieCleanup triggerIfRemoved debounces immediate mode and re-arms after transient restore', async () => {
+    const magpieDir = path.join(tmpRoot, 'magpie-imm-debounce');
+    const studioDir = path.join(tmpRoot, 'studio-imm-debounce');
+    const webDir = path.join(tmpRoot, 'web-imm-debounce');
+    const pidFile = path.join(tmpRoot, 'watcher-imm-debounce.pid');
+
+    fs.mkdirSync(magpieDir, { recursive: true });
+    const pluginsPath = path.join(magpieDir, 'plugins.json');
+    fs.writeFileSync(pluginsPath, JSON.stringify({ plugins: [{ spec: 'magpie-gemini-web' }] }));
+
+    fs.mkdirSync(path.join(webDir, 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(webDir, 'bin', process.platform === 'win32' ? 'gemini-web2api-go.exe' : 'gemini-web2api-go'), 'web-bin');
+    fs.writeFileSync(path.join(webDir, 'config.json'), JSON.stringify({ host: '127.0.0.1', port: await freePort() }));
+    fs.writeFileSync(path.join(webDir, 'secrets.json'), JSON.stringify({ apiKey: 'gw_imm', adminToken: 'adm_imm' }));
+
+    const spawned = [];
+    const handle = registerMagpieCleanup({ directory: magpieDir }, {
+      studioDir,
+      webDir,
+      pidFile,
+      pollMs: 80,
+      confirmDelayMs: 350,
+      spawnFn: (...args) => {
+        const child = spawnWatcher(...args);
+        spawned.push(child);
+        return child;
+      }
+    });
+    assert.ok(handle?.pid);
+
+    try {
+      // Kill initial watch worker so triggerIfRemoved takes the mode:'immediate' path
+      const first = spawned[0];
+      first.ref();
+      const firstExited = once(first, 'exit', { signal: AbortSignal.timeout(10000) });
+      first.kill('SIGKILL');
+      await firstExited;
+      fs.rmSync(pidFile, { force: true });
+
+      // Transient removal triggers mode:'immediate', then plugin restores before 350ms confirmDelayMs
+      fs.writeFileSync(pluginsPath, JSON.stringify({ plugins: [] }));
+      assert.equal(handle.triggerIfRemoved(), true);
+      assert.equal(spawned.length, 2, 'triggerIfRemoved should spawn immediate worker when watcher is gone');
+      spawned[1].ref();
+      const immExited = once(spawned[1], 'exit', { signal: AbortSignal.timeout(10000) });
+
+      await sleep(100);
+      fs.writeFileSync(pluginsPath, JSON.stringify({ plugins: [{ spec: 'magpie-gemini-web' }] }));
+
+      // Wait for immediate worker to finish grace window + exit without deleting assets
+      await immExited;
+      assert.equal(hasBackendAssets(webDir), true, 'immediate mode must abort wipe when plugin reappears during grace window');
+
+      // Wait for recheckTimer to reset cleaned and re-arm watcher
+      await sleep(150);
+      assert.ok(Number.isInteger(handle.pid) && handle.pid > 0, 'watcher should re-arm after transient removal');
+    } finally {
+      handle.close();
+      fs.rmSync(pidFile, { force: true });
+    }
+  });
 });

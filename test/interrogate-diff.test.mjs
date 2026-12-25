@@ -105,7 +105,13 @@ describe('Diff interrogation and subsystem verification planner', () => {
     assert.equal(analysis.hazards['process-liveness'], 1);
     assert.equal(analysis.hazards['filesystem-lock-or-state'], 1);
     assert.equal(analysis.hazards['network-auth-proxy'], 1);
-    assert.ok(analysis.commands.some(c => c.optionalRuntime === 'bun'));
+    assert.deepEqual(
+      analysis.commands.filter(c => c.optionalRuntime === 'bun').map(c => c.label),
+      [
+        'bun test test/studio-connect.test.mjs --timeout 15000',
+        'bun test test/studio-connect-legacy.test.mjs --timeout 15000'
+      ]
+    );
     assert.equal(analysis.commands[0].label, 'node scripts/check-guardrails.mjs');
     assert.equal(analysis.commands.at(-1).label, 'npm pack --dry-run');
 
@@ -113,6 +119,8 @@ describe('Diff interrogation and subsystem verification planner', () => {
     assert.match(brief, /Independent Diff Interrogation Brief/);
     assert.match(brief, /\*\*child-process\*\*/);
     assert.match(brief, /lib\/proc\.mjs:11/);
+    assert.match(brief, /bun test test\/studio-connect\.test\.mjs --timeout 15000/);
+    assert.match(brief, /bun test test\/studio-connect-legacy\.test\.mjs --timeout 15000/);
   });
 
   it('resolves both modified tracked files and newly created untracked files in a git repo', () => {
@@ -144,7 +152,11 @@ describe('Diff interrogation and subsystem verification planner', () => {
       spawnSyncFn: cmd => (cmd === 'bun' ? { error: Object.assign(new Error('not found'), { code: 'ENOENT' }), status: null } : { status: 0 })
     });
     assert.equal(skippedOk.ok, true);
-    assert.equal(skippedOk.results.find(r => r.label.startsWith('bun test')).status, 'skipped');
+    const bunResults = skippedOk.results.filter(r => r.label.startsWith('bun test'));
+    assert.deepEqual(bunResults.map(r => [r.label, r.status]), [
+      ['bun test test/studio-connect.test.mjs --timeout 15000', 'skipped'],
+      ['bun test test/studio-connect-legacy.test.mjs --timeout 15000', 'skipped']
+    ]);
 
     const failed = runVerificationPlan(analysis, {
       stdio: 'ignore',
@@ -152,5 +164,138 @@ describe('Diff interrogation and subsystem verification planner', () => {
     });
     assert.equal(failed.ok, false);
     assert.equal(failed.results.at(-1).status, 'failed');
+  });
+
+  it('maps modular lib/shared, lib/studio, lib/backend-*, lib/native-*, lib/web-*, lib/proxy-recovery, lib/i18n, and test/shared-utils', () => {
+    const cases = [
+      {
+        file: 'lib/shared/fs-utils.mjs',
+        subsystems: ['shared-utils'],
+        tests: ['test/shared-utils.test.mjs', 'test/native.test.mjs', 'test/studio-native.test.mjs', 'test/cleanup.test.mjs', 'test/zombie.test.mjs'],
+        bun: false
+      },
+      {
+        file: 'lib/shared/proc-inspect.mjs',
+        subsystems: ['shared-utils', 'proc-liveness'],
+        tests: ['test/shared-utils.test.mjs', 'test/zombie.test.mjs', 'test/native.test.mjs', 'test/cleanup.test.mjs', 'test/studio-native.test.mjs'],
+        bun: false
+      },
+      {
+        file: 'lib/shared/cookies.mjs',
+        subsystems: ['shared-utils', 'setup'],
+        tests: ['test/shared-utils.test.mjs', 'test/setup.test.mjs', 'test/studio-native.test.mjs', 'test/studio-docker.test.mjs'],
+        bun: false
+      },
+      {
+        file: 'lib/studio/connect-http.mjs',
+        subsystems: ['studio-connect'],
+        tests: ['test/studio-connect.test.mjs', 'test/studio-connect-legacy.test.mjs', 'test/studio-page.test.mjs'],
+        bun: true
+      },
+      {
+        file: 'lib/studio/connect-proxy.mjs',
+        subsystems: ['studio-connect'],
+        tests: ['test/studio-connect.test.mjs', 'test/studio-connect-legacy.test.mjs'],
+        bun: true
+      },
+      {
+        file: 'lib/studio/lifecycle.mjs',
+        subsystems: ['studio-runtime'],
+        tests: ['test/studio-native.test.mjs', 'test/studio-official.test.mjs', 'test/studio-user-backend.test.mjs', 'test/zombie.test.mjs'],
+        bun: true
+      },
+      {
+        file: 'lib/studio/usage.mjs',
+        subsystems: ['studio-web'],
+        tests: ['test/studio.test.mjs', 'test/studio-native.test.mjs', 'test/i18n.test.mjs'],
+        bun: false
+      },
+      {
+        file: 'lib/studio/signin.mjs',
+        subsystems: ['studio-web'],
+        tests: ['test/studio.test.mjs', 'test/studio-connect.test.mjs', 'test/studio-page.test.mjs'],
+        bun: true
+      },
+      {
+        file: 'lib/backend-config.mjs',
+        subsystems: ['backend'],
+        tests: ['test/backend.test.mjs', 'test/backend-release.test.mjs', 'test/cite.test.mjs', 'test/studio.test.mjs'],
+        bun: false
+      },
+      {
+        file: 'lib/web-forward.mjs',
+        subsystems: ['web-plugin'],
+        tests: ['test/backend.test.mjs', 'test/setup.test.mjs', 'test/cite.test.mjs', 'test/cleanup.test.mjs'],
+        bun: false
+      },
+      {
+        file: 'lib/native-lifecycle.mjs',
+        subsystems: ['native-plugin'],
+        tests: ['test/native.test.mjs', 'test/backend-release.test.mjs', 'test/setup.test.mjs'],
+        bun: false
+      },
+      {
+        file: 'lib/proxy-recovery.mjs',
+        subsystems: ['setup'],
+        tests: ['test/setup.test.mjs', 'test/backend.test.mjs', 'test/i18n.test.mjs'],
+        bun: false
+      },
+      {
+        file: 'lib/i18n.mjs',
+        subsystems: ['i18n'],
+        tests: ['test/i18n.test.mjs', 'test/studio-native.test.mjs', 'test/studio.test.mjs'],
+        bun: false
+      },
+      {
+        file: 'test/shared-utils.test.mjs',
+        subsystems: ['tests'],
+        tests: ['test/shared-utils.test.mjs'],
+        bun: false
+      }
+    ];
+
+    for (const c of cases) {
+      const analysis = analyzeDiff({ files: [c.file], patch: '' });
+      for (const sub of c.subsystems) {
+        assert.ok(analysis.subsystems.includes(sub), `${c.file} missing subsystem ${sub}`);
+      }
+      for (const t of c.tests) {
+        assert.ok(analysis.testFiles.includes(t), `${c.file} missing test ${t}`);
+      }
+      const bunLabels = analysis.commands.filter(cmd => cmd.optionalRuntime === 'bun').map(cmd => cmd.label);
+      assert.deepEqual(
+        bunLabels,
+        c.bun
+          ? [
+              'bun test test/studio-connect.test.mjs --timeout 15000',
+              'bun test test/studio-connect-legacy.test.mjs --timeout 15000'
+            ]
+          : [],
+        `${c.file} bun expectation`
+      );
+    }
+  });
+
+  it('maps every runtime file currently under lib/ to at least one subsystem and existing test', () => {
+    const repoRoot = path.resolve(import.meta.dirname, '..');
+    const libDir = path.join(repoRoot, 'lib');
+    const libFiles = [];
+    const stack = [libDir];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      for (const entry of fs.readdirSync(cur, { withFileTypes: true })) {
+        const full = path.join(cur, entry.name);
+        if (entry.isDirectory()) stack.push(full);
+        else if (entry.isFile() && /\.(?:mjs|cjs)$/.test(entry.name)) {
+          libFiles.push(path.relative(repoRoot, full).split(path.sep).join('/'));
+        }
+      }
+    }
+    assert.ok(libFiles.length > 0);
+    for (const rel of libFiles.sort()) {
+      const analysis = analyzeDiff({ files: [rel], patch: '', cwd: repoRoot });
+      assert.ok(analysis.subsystems.length > 0, `Unmapped lib file subsystem: ${rel}`);
+      assert.ok(analysis.testFiles.length > 0, `Unmapped lib file tests: ${rel}`);
+    }
   });
 });

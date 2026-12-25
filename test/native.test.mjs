@@ -5,13 +5,20 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { spawn } from 'node:child_process';
 import {
+  BACKEND_VERSION,
+  PINNED_BINARIES,
+  pinnedBinary,
   binaryPath,
   installBackend,
   startBackend,
+  ensureBackend,
   statusBackend,
+  cleanBackend,
   computeFileHash
 } from '../lib/native.mjs';
+import { processAlive } from '../lib/proc.mjs';
 
 function makeTempDir() {
   const dir = path.join(os.tmpdir(), `magpie-test-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`);
@@ -310,3 +317,370 @@ describe('strict_model on existing installer configs', () => {
     }
   });
 });
+
+describe('Wave 2B native lifecycle regressions', () => {
+  it('recovers immediately from a dead-PID .setup.lock instead of hanging 10 minutes (#83/#136)', async () => {
+    const dataDir = makeTempDir();
+    const content = Buffer.from('locked binary fixture');
+    const expectedHash = crypto.createHash('sha256').update(content).digest('hex');
+    const lockPath = path.join(dataDir, '.setup.lock');
+    // Dead PID (far above OS pid limit) written with a fresh timestamp
+    fs.writeFileSync(lockPath, `2147483000\n${Date.now()}\ndead-token\n`, { mode: 0o600 });
+    try {
+      const started = Date.now();
+      await installBackend({
+        dataDir,
+        platform: process.platform,
+        arch: process.arch,
+        expectedHash,
+        url: 'http://fixture.invalid/bin',
+        fetchFn: async () => new Response(content, { status: 200 })
+      });
+      assert.ok(Date.now() - started < 3000, 'dead-PID lock must be reclaimed immediately');
+      assert.equal(fs.existsSync(lockPath), false);
+      assert.equal(computeFileHash(binaryPath(dataDir)), expectedHash);
+    } finally {
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('fast-fails when spawned child exits early or emits spawn error, and attaches backend.log tail', async () => {
+    const dataDir = makeTempDir();
+    const bin = binaryPath(dataDir);
+    fs.mkdirSync(path.dirname(bin), { recursive: true });
+    const bytes = Buffer.from('early-exit-bin');
+    fs.writeFileSync(bin, bytes, { mode: 0o700 });
+    const hash = computeFileHash(bin);
+    fs.writeFileSync(path.join(dataDir, 'argon-build.json'), JSON.stringify({ sha256: hash }));
+    fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({ host: '127.0.0.1', port: 18089 }));
+    fs.writeFileSync(path.join(dataDir, 'secrets.json'), JSON.stringify({ apiKey: 'gw_e', adminToken: 'adm_e' }));
+    fs.writeFileSync(path.join(dataDir, 'backend.log'), 'fatal: bind address already in use\n');
+
+    try {
+      const t0 = Date.now();
+      await assert.rejects(
+        ensureBackend({
+          dataDir,
+          startTimeoutMs: 10000,
+          fetchFn: async () => { throw new Error('ECONNREFUSED'); },
+          spawnFn: () => {
+            const child = new EventEmitter();
+            child.pid = 999998;
+            child.unref = () => {};
+            setTimeout(() => child.emit('exit', 2, null), 20);
+            return child;
+          }
+        }),
+        err => /exited early \(exit code 2\)/.test(err.message) && /bind address already in use/.test(err.message)
+      );
+      assert.ok(Date.now() - t0 < 2000, 'early exit must not wait out startTimeoutMs');
+      assert.equal(fs.existsSync(path.join(dataDir, 'backend.pid')), false);
+
+      const t1 = Date.now();
+      await assert.rejects(
+        ensureBackend({
+          dataDir,
+          startTimeoutMs: 10000,
+          fetchFn: async () => { throw new Error('ECONNREFUSED'); },
+          spawnFn: () => {
+            const child = new EventEmitter();
+            child.unref = () => {};
+            setTimeout(() => child.emit('error', new Error('spawn ENOENT')), 15);
+            return child;
+          }
+        }),
+        /failed to start \(spawn ENOENT\)/
+      );
+      assert.ok(Date.now() - t1 < 2000, 'spawn error must not wait out startTimeoutMs');
+    } finally {
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('deduplicates concurrent ensureBackend starts for the same dataDir via singleFlight', async () => {
+    const dataDir = makeTempDir();
+    const bin = binaryPath(dataDir);
+    fs.mkdirSync(path.dirname(bin), { recursive: true });
+    const bytes = Buffer.from('sf-bin');
+    fs.writeFileSync(bin, bytes, { mode: 0o700 });
+    fs.writeFileSync(path.join(dataDir, 'argon-build.json'), JSON.stringify({ sha256: computeFileHash(bin) }));
+    fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({ host: '127.0.0.1', port: 18090, strict_model: true }));
+    fs.writeFileSync(path.join(dataDir, 'secrets.json'), JSON.stringify({ apiKey: 'gw_sf', adminToken: 'adm_sf' }));
+
+    let spawns = 0;
+    let ready = false;
+    try {
+      const opts = {
+        dataDir,
+        fetchFn: async () => {
+          if (!ready) throw new Error('ECONNREFUSED');
+          return Response.json({ data: [] });
+        },
+        spawnFn: () => {
+          spawns++;
+          setTimeout(() => { ready = true; }, 40);
+          const child = new EventEmitter();
+          child.pid = 43210;
+          child.unref = () => {};
+          return child;
+        }
+      };
+      const [a, b] = await Promise.all([ensureBackend(opts), ensureBackend(opts)]);
+      assert.equal(spawns, 1, 'concurrent ensureBackend calls must spawn only once');
+      assert.equal(a.apiKey, 'gw_sf');
+      assert.equal(b.apiKey, 'gw_sf');
+    } finally {
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects empty response body in installBackend and null config.json in startBackend cleanly', async () => {
+    const dataDir = makeTempDir();
+    try {
+      await assert.rejects(
+        installBackend({
+          dataDir,
+          platform: 'linux',
+          arch: 'x64',
+          url: 'http://fixture.invalid/bin',
+          expectedHash: '0'.repeat(64),
+          fetchFn: async () => new Response(null, { status: 200 })
+        }),
+        /empty response body/
+      );
+
+      const bin = binaryPath(dataDir);
+      fs.mkdirSync(path.dirname(bin), { recursive: true });
+      fs.writeFileSync(bin, 'bin');
+      const h = computeFileHash(bin);
+      fs.writeFileSync(path.join(dataDir, 'config.json'), 'null');
+      fs.writeFileSync(path.join(dataDir, 'secrets.json'), JSON.stringify({ apiKey: 'k', adminToken: 'a' }));
+      assert.throws(() => startBackend({ dataDir, expectedHash: h }), /Invalid configuration format/);
+    } finally {
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('auto-upgrades a verified running stale managed daemon when pinned binary hash changed (#98/#83/#136)', async t => {
+    const dataDir = makeTempDir();
+    t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+    const bin = binaryPath(dataDir);
+    fs.mkdirSync(path.dirname(bin), { recursive: true });
+    // Copy node binary as the stale running daemon so verifyProcessIdentity succeeds.
+    fs.copyFileSync(process.execPath, bin, fs.constants.COPYFILE_FICLONE);
+    fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({ host: '127.0.0.1', port: 18091, strict_model: true }));
+    fs.writeFileSync(path.join(dataDir, 'secrets.json'), JSON.stringify({ apiKey: 'gw_upg', adminToken: 'adm_upg' }));
+
+    const nextBinary = Buffer.from('upgraded-pinned-binary-fixture');
+    const nextHash = crypto.createHash('sha256').update(nextBinary).digest('hex');
+    const key = `${process.platform}-${process.arch}`;
+    const prevPin = PINNED_BINARIES[key];
+    PINNED_BINARIES[key] = { ...prevPin, sha256: nextHash };
+    t.after(() => { PINNED_BINARIES[key] = prevPin; });
+
+    const nodeLib = path.join(path.dirname(fs.realpathSync(process.execPath)), '..', 'lib');
+    const staleChild = spawn(bin, ['-e', 'process.send("ready"); setInterval(() => {}, 1000)'], {
+      env: { ...process.env, DYLD_LIBRARY_PATH: nodeLib, LD_LIBRARY_PATH: nodeLib },
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc']
+    });
+    const staleExited = new Promise(resolve => staleChild.on('exit', resolve));
+    t.after(async () => {
+      try { staleChild.kill('SIGKILL'); } catch {}
+      await staleExited;
+    });
+    await new Promise((resolve, reject) => {
+      staleChild.once('message', resolve);
+      staleChild.once('error', reject);
+    });
+    fs.writeFileSync(path.join(dataDir, 'backend.pid'), `${staleChild.pid}\n`, { mode: 0o600 });
+
+    let upgradedSpawned = false;
+    let aliveDuringDownload = false;
+    const pinUrl = pinnedBinary(process.platform, process.arch).url;
+    const setup = await ensureBackend({
+      dataDir,
+      fetchFn: async url => {
+        if (url === pinUrl) {
+          aliveDuringDownload = processAlive(staleChild.pid);
+          return new Response(nextBinary, { status: 200 });
+        }
+        if (processAlive(staleChild.pid)) return Response.json({ data: [] });
+        if (upgradedSpawned) return Response.json({ data: [] });
+        throw new Error('ECONNREFUSED');
+      },
+      spawnFn: () => {
+        upgradedSpawned = true;
+        const child = new EventEmitter();
+        child.pid = 54321;
+        child.unref = () => {};
+        return child;
+      }
+    });
+
+    await staleExited;
+    assert.equal(aliveDuringDownload, true, 'live daemon must remain running while replacement is downloading');
+    assert.equal(processAlive(staleChild.pid), false, 'stale managed daemon must be stopped');
+    assert.equal(upgradedSpawned, true, 'upgraded backend must be launched');
+    assert.deepEqual(fs.readFileSync(bin), nextBinary, 'pinned binary must replace stale binary');
+    assert.equal(setup.apiKey, 'gw_upg');
+  });
+
+  it('keeps the live stale managed daemon running when upgrade download fails (offline / GitHub blocked)', async t => {
+    const dataDir = makeTempDir();
+    t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+    const bin = binaryPath(dataDir);
+    fs.mkdirSync(path.dirname(bin), { recursive: true });
+    fs.copyFileSync(process.execPath, bin, fs.constants.COPYFILE_FICLONE);
+    fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({ host: '127.0.0.1', port: 18093, strict_model: true }));
+    fs.writeFileSync(path.join(dataDir, 'secrets.json'), JSON.stringify({ apiKey: 'gw_offline', adminToken: 'adm_offline' }));
+
+    const nextHash = crypto.createHash('sha256').update('unreachable-next-binary').digest('hex');
+    const key = `${process.platform}-${process.arch}`;
+    const prevPin = PINNED_BINARIES[key];
+    PINNED_BINARIES[key] = { ...prevPin, sha256: nextHash };
+    t.after(() => { PINNED_BINARIES[key] = prevPin; });
+
+    const nodeLib = path.join(path.dirname(fs.realpathSync(process.execPath)), '..', 'lib');
+    const staleChild = spawn(bin, ['-e', 'process.send("ready"); setInterval(() => {}, 1000)'], {
+      env: { ...process.env, DYLD_LIBRARY_PATH: nodeLib, LD_LIBRARY_PATH: nodeLib },
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc']
+    });
+    const staleExited = new Promise(resolve => staleChild.on('exit', resolve));
+    t.after(async () => {
+      try { staleChild.kill('SIGKILL'); } catch {}
+      await staleExited;
+    });
+    await new Promise((resolve, reject) => {
+      staleChild.once('message', resolve);
+      staleChild.once('error', reject);
+    });
+    fs.writeFileSync(path.join(dataDir, 'backend.pid'), `${staleChild.pid}\n`, { mode: 0o600 });
+
+    const errors = [];
+    const origErr = console.error;
+    console.error = (...args) => errors.push(args.join(' '));
+    let spawned = false;
+    const pinUrl = pinnedBinary(process.platform, process.arch).url;
+    try {
+      const setup = await ensureBackend({
+        dataDir,
+        fetchFn: async url => {
+          if (url === pinUrl) return new Response('Service Unavailable', { status: 503 });
+          if (processAlive(staleChild.pid)) return Response.json({ data: [] });
+          throw new Error('ECONNREFUSED');
+        },
+        spawnFn: () => {
+          spawned = true;
+          throw new Error('must not spawn when upgrade download failed');
+        }
+      });
+      assert.equal(setup.apiKey, 'gw_offline');
+      assert.equal(processAlive(staleChild.pid), true, 'live working daemon must stay running when download fails');
+      assert.equal(spawned, false);
+      assert.ok(errors.some(line => line.includes('keeping running backend')));
+    } finally {
+      console.error = origErr;
+    }
+  });
+
+  it('repairs and upgrades cleanly without EADDRINUSE when binPath was unlinked while a verified managed daemon is still serving', { skip: process.platform === 'win32' && 'Windows locks running executables against unlink' }, async t => {
+    const dataDir = makeTempDir();
+    t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+    const bin = binaryPath(dataDir);
+    fs.mkdirSync(path.dirname(bin), { recursive: true });
+    fs.copyFileSync(process.execPath, bin, fs.constants.COPYFILE_FICLONE);
+    fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({ host: '127.0.0.1', port: 18094, strict_model: true }));
+    fs.writeFileSync(path.join(dataDir, 'secrets.json'), JSON.stringify({ apiKey: 'gw_unlinked', adminToken: 'adm_unlinked' }));
+
+    const nextBinary = Buffer.from('repaired-pinned-binary-fixture');
+    const nextHash = crypto.createHash('sha256').update(nextBinary).digest('hex');
+    const key = `${process.platform}-${process.arch}`;
+    const prevPin = PINNED_BINARIES[key];
+    PINNED_BINARIES[key] = { ...prevPin, sha256: nextHash };
+    t.after(() => { PINNED_BINARIES[key] = prevPin; });
+
+    const nodeLib = path.join(path.dirname(fs.realpathSync(process.execPath)), '..', 'lib');
+    const staleChild = spawn(bin, ['-e', 'process.send("ready"); setInterval(() => {}, 1000)'], {
+      env: { ...process.env, DYLD_LIBRARY_PATH: nodeLib, LD_LIBRARY_PATH: nodeLib },
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc']
+    });
+    const staleExited = new Promise(resolve => staleChild.on('exit', resolve));
+    t.after(async () => {
+      try { staleChild.kill('SIGKILL'); } catch {}
+      await staleExited;
+    });
+    await new Promise((resolve, reject) => {
+      staleChild.once('message', resolve);
+      staleChild.once('error', reject);
+    });
+    fs.writeFileSync(path.join(dataDir, 'backend.pid'), `${staleChild.pid}\n`, { mode: 0o600 });
+    // Unlink binary while verified daemon is still running & serving
+    fs.unlinkSync(bin);
+    assert.equal(fs.existsSync(bin), false);
+
+    let aliveDuringDownload = false;
+    let aliveAtSpawn = true;
+    let upgradedSpawned = false;
+    const pinUrl = pinnedBinary(process.platform, process.arch).url;
+    const setup = await ensureBackend({
+      dataDir,
+      fetchFn: async url => {
+        if (url === pinUrl) {
+          aliveDuringDownload = processAlive(staleChild.pid);
+          return new Response(nextBinary, { status: 200 });
+        }
+        if (processAlive(staleChild.pid)) return Response.json({ data: [] });
+        if (upgradedSpawned) return Response.json({ data: [] });
+        throw new Error('ECONNREFUSED');
+      },
+      spawnFn: () => {
+        aliveAtSpawn = processAlive(staleChild.pid);
+        upgradedSpawned = true;
+        const child = new EventEmitter();
+        child.pid = 54322;
+        child.unref = () => {};
+        return child;
+      }
+    });
+
+    await staleExited;
+    assert.equal(aliveDuringDownload, true, 'serving daemon must stay alive until download succeeds');
+    assert.equal(aliveAtSpawn, false, 'stale daemon must be stopped before launching replacement (no EADDRINUSE)');
+    assert.equal(upgradedSpawned, true);
+    assert.deepEqual(fs.readFileSync(bin), nextBinary);
+    assert.equal(setup.apiKey, 'gw_unlinked');
+  });
+
+  it('reports outdated flag in statusBackend and accurate stopped:false in cleanBackend on foreign listener', async () => {
+    const dataDir = makeTempDir();
+    fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({ host: '127.0.0.1', port: 18092 }));
+    fs.writeFileSync(path.join(dataDir, 'secrets.json'), JSON.stringify({ apiKey: 'gw_st', adminToken: 'adm_st' }));
+    const origLog = console.log;
+    console.log = () => {};
+    try {
+      const oldStatus = await statusBackend({
+        dataDir,
+        fetchFn: async () => Response.json({ status: 'ok', version: '4.31.0-magpie.2', models: [] })
+      });
+      assert.equal(oldStatus.outdated, true);
+      assert.equal(oldStatus.expectedVersion, BACKEND_VERSION);
+
+      const currentStatus = await statusBackend({
+        dataDir,
+        fetchFn: async () => Response.json({ status: 'ok', version: BACKEND_VERSION.slice(1), models: [] })
+      });
+      assert.equal(currentStatus.outdated, false);
+
+      const cleanRes = await cleanBackend({
+        dataDir,
+        fetchFn: async () => new Response('foreign', { status: 401 })
+      });
+      assert.equal(cleanRes.stopped, false);
+      assert.match(cleanRes.reported, /foreign/);
+    } finally {
+      console.log = origLog;
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});
+

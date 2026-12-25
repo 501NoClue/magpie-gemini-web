@@ -1,11 +1,12 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { GeminiWebPlugin } from '../index.mjs';
-import { parseUsage, parseUsageFromPage, windowsOf, accountUsage, accountEmail, poolAccounts, usage } from '../lib/usage.mjs';
+import { parseUsage, parseUsageFromPage, windowsOf, accountUsage, accountEmail, poolAccounts, poolChoices, usage } from '../lib/usage.mjs';
 
 // A reply the Usage page's query gets, cut to what the plugin reads. getUsageInfo is nested
 // under if_can_see_usage_limits; legacy keeps the previous viewer.rpcs shape.
@@ -525,5 +526,240 @@ describe('28. Gemini usage limits', () => {
     assert.match(out.error, /本地后端/);
     assert.equal(out.signIn, 'kept');
     assert.match((await plugin.auth.usage(async () => undefined)).error, /还没有登录/);
+  });
+
+  it('parses {...} Relay object chunks and ignores unrelated non-usage preload scripts without discarding fallback', () => {
+    const payloadObj = JSON.parse(reply(0.45, 0.15))[0];
+    const objectChunkHtml = `<script data-bg3-relay-preload>${JSON.stringify({
+      events: [
+        { id: 'obj:0', kind: 'chunk', chunk: ")]}'\n" + JSON.stringify(payloadObj).slice(0, 30) },
+        { id: 'obj:0', kind: 'chunk', chunk: JSON.stringify(payloadObj).slice(30) }
+      ]
+    })}</script>`;
+    const parsedObj = parseUsageFromPage(objectChunkHtml);
+    assert.equal(parsedObj.pools.length, 2);
+    assert.equal(windowsOf(parsedObj.pools)[0].used, 45);
+
+    const viewerObjHtml = `<script data-bg3-relay-preload>${JSON.stringify({
+      events: [{ id: 'viewer:0', kind: 'chunk', chunk: JSON.stringify(payloadObj.data) }]
+    })}</script>`;
+    assert.equal(parseUsageFromPage(viewerObjHtml).pools.length, 2);
+
+    // Valid unrelated Relay preload scripts (object or array) must NOT mark corrupt = true
+    // and discard a valid empty-pools fallback usage entry.
+    const emptyUsage = JSON.stringify([{ data: { viewer: { rpcs: { getUsageInfo: { subscriptionTier: 'TIER0', pools: [] } } } } }]);
+    const unrelatedObj = JSON.stringify({ data: { sidebar: { recentChats: ['a', 'b'] } } });
+    const unrelatedArr = JSON.stringify([{ data: { experiments: ['flag1'] } }]);
+    const htmlWithUnrelated =
+      `<script data-bg3-relay-preload>${JSON.stringify({ events: [{ id: 'usage:0', kind: 'chunk', chunk: emptyUsage }] })}</script>` +
+      `<script data-bg3-relay-preload>${JSON.stringify({ events: [{ id: 'sidebar:0', kind: 'chunk', chunk: unrelatedObj }] })}</script>` +
+      `<script data-bg3-relay-preload>${JSON.stringify({ events: [{ id: 'exp:0', kind: 'chunk', chunk: unrelatedArr }] })}</script>`;
+    assert.deepEqual(parseUsageFromPage(htmlWithUnrelated), { tier: 'TIER0', pools: [] });
+  });
+
+  it('rejects non-finite and negative percentageUsed values in windowsOf', () => {
+    assert.deepEqual(windowsOf([
+      { poolType: 'GXU_FIVE_HOURLY', percentageUsed: Infinity },
+      { poolType: 'GXU_WEEKLY', percentageUsed: NaN }
+    ]), []);
+    assert.deepEqual(windowsOf([
+      { poolType: 'GXU_FIVE_HOURLY', percentageUsed: -Infinity },
+      { poolType: 'GXU_WEEKLY', percentageUsed: -0.01 }
+    ]), []);
+    assert.deepEqual(windowsOf([
+      { poolType: 'GXU_FIVE_HOURLY', percentageUsed: '0.5' },
+      { poolType: 'GXU_WEEKLY', percentageUsed: null }
+    ]), []);
+  });
+
+  it('waits for SQLITE_BUSY write locks via busy_timeout in poolAccounts', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-gemini-web-busy-'));
+    const dbPath = path.join(dir, 'gemini.db');
+    try {
+      const db = new DatabaseSync(dbPath);
+      db.exec(`CREATE TABLE proxies (id INTEGER PRIMARY KEY, name TEXT, url TEXT, enabled INTEGER);
+        CREATE TABLE accounts (id INTEGER PRIMARY KEY, label TEXT, cookie TEXT, status TEXT, proxy_id INTEGER);
+        INSERT INTO accounts VALUES (1, 'busy-test', 'c-busy', 'enabled', NULL);`);
+      db.close();
+
+      // Hold an EXCLUSIVE lock in a separate process for ~180ms so poolAccounts must wait via busy_timeout.
+      const lockerScript = `
+        import { DatabaseSync } from 'node:sqlite';
+        const db = new DatabaseSync(process.argv[1]);
+        db.exec('BEGIN EXCLUSIVE');
+        process.stdout.write('LOCKED\\n');
+        setTimeout(() => {
+          db.exec('COMMIT');
+          db.close();
+        }, 180);
+      `;
+      const child = spawn(process.execPath, ['--input-type=module', '-e', lockerScript, dbPath], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true
+      });
+      await new Promise((resolve, reject) => {
+        let out = '';
+        child.stdout.on('data', chunk => {
+          out += chunk.toString('utf8');
+          if (out.includes('LOCKED')) resolve();
+        });
+        child.once('error', reject);
+        child.once('exit', code => {
+          if (!out.includes('LOCKED')) reject(new Error(`locker exited early with code ${code}`));
+        });
+      });
+
+      const rows = await poolAccounts(dir);
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].cookie, 'c-busy');
+      await new Promise(resolve => child.once('exit', resolve));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('deduplicates concurrent accountEmail lookups and retries transient errors without a 6h lockout', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+
+    // 1. Concurrent callers share one in-flight /app request and both resolve to the email.
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    let appCalls = 0;
+    const gatedFetch = async url => {
+      if (url.endsWith('/app')) {
+        appCalls++;
+        await gate;
+        return new Response('<script>window.WIZ_global_data = {"oPEP7c":"shared@gmail.com"};</script>', { status: 200 });
+      }
+      return new Response(reply(0.1, 0.2), { status: 200 });
+    };
+    const pool = async () => [{ id: 801, cookie: 'c801', pooled: 0 }];
+    const [uRes, cRes] = await Promise.all([
+      usage({ poolAccounts: pool, fetchFn: gatedFetch }),
+      poolChoices({ poolAccounts: pool, fetchFn: gatedFetch }),
+      (async () => {
+        await new Promise(r => setImmediate(r));
+        release();
+      })()
+    ]);
+    assert.equal(appCalls, 1);
+    assert.equal(uRes.user, 'shared@gmail.com');
+    assert.equal(cRes[0].email, 'shared@gmail.com');
+
+    // 2. Transient errors use a short retry backoff (not 6h), while resolved emails stay cached for 6h.
+    let failNext = true;
+    let transientCalls = 0;
+    const flakyFetch = async () => {
+      transientCalls++;
+      if (failNext) return new Response('', { status: 500 });
+      return new Response('<script>window.WIZ_global_data = {"oPEP7c":"recovered@gmail.com"};</script>', { status: 200 });
+    };
+    const acc = { id: 802, cookie: 'c802', pooled: 0 };
+    await assert.rejects(accountEmail(acc, { fetchFn: flakyFetch }), /HTTP 500/);
+    assert.equal(transientCalls, 1);
+
+    // Within the short backoff window (10s): returns undefined without re-fetching.
+    failNext = false;
+    t.mock.timers.tick(10 * 1000);
+    assert.equal(await accountEmail(acc, { fetchFn: flakyFetch }), undefined);
+    assert.equal(transientCalls, 1);
+
+    // After the short error backoff (~60s): retries and resolves instead of being locked out for 6 hours.
+    t.mock.timers.tick(51 * 1000);
+    assert.equal(await accountEmail(acc, { fetchFn: flakyFetch }), 'recovered@gmail.com');
+    assert.equal(transientCalls, 2);
+
+    // Resolved email stays cached for 6 hours.
+    t.mock.timers.tick(5 * 3600 * 1000);
+    assert.equal(await accountEmail(acc, { fetchFn: flakyFetch }), 'recovered@gmail.com');
+    assert.equal(transientCalls, 2);
+
+    // Past 6 hours: refreshes.
+    t.mock.timers.tick(2 * 3600 * 1000);
+    assert.equal(await accountEmail(acc, { fetchFn: flakyFetch }), 'recovered@gmail.com');
+    assert.equal(transientCalls, 3);
+  });
+
+  it('busts failed usage and stale email caches on cookie/proxy fix while keeping healthy cache stable across routine cookie rotation', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+
+    // 1. Failed usage read (expired cookie) immediately retries when cookie is replaced.
+    const calls1 = [];
+    let cookie1 = '__Secure-1PSID=OLD1; SAPISID=OLDSAP1; __Secure-1PSIDTS=ts1';
+    const fetch1 = fakeFetch(
+      {
+        [cookie1]: 302,
+        '__Secure-1PSID=NEW1; SAPISID=NEWSAP1; __Secure-1PSIDTS=ts1': reply(0.25, 0.1)
+      },
+      calls1,
+      { '__Secure-1PSID=NEW1; SAPISID=NEWSAP1; __Secure-1PSIDTS=ts1': 'fresh@gmail.com' }
+    );
+    const pool1 = async () => [{ id: 803, cookie: cookie1, pooled: 0 }];
+    assert.match((await usage({ poolAccounts: pool1, fetchFn: fetch1 })).error, /Cookie 已失效/);
+
+    // Same cookie 1 minute later: still backed off by USAGE_RETRY_MS (10 min).
+    t.mock.timers.tick(60 * 1000);
+    assert.match((await usage({ poolAccounts: pool1, fetchFn: fetch1 })).error, /Cookie 已失效/);
+    assert.equal(calls1.filter(c => c.url.includes('executeQuery')).length, 1);
+
+    // Replace cookie (re-login): busts both the 10-min error cache and failed email backoff immediately.
+    cookie1 = '__Secure-1PSID=NEW1; SAPISID=NEWSAP1; __Secure-1PSIDTS=ts1';
+    t.mock.timers.tick(5 * 1000);
+    const recovered = await usage({ poolAccounts: pool1, fetchFn: fetch1 });
+    assert.equal(recovered.user, 'fresh@gmail.com');
+    assert.equal(recovered.windows[0].used, 25);
+    assert.equal(calls1.filter(c => c.url.includes('executeQuery')).length, 2);
+
+    // Routine __Secure-1PSIDTS rotation within 30s keeps healthy usage AND email cache stable (0 extra calls).
+    const beforeRotationCalls = calls1.length;
+    cookie1 = '__Secure-1PSID=NEW1; SAPISID=NEWSAP1; __Secure-1PSIDTS=ts2';
+    t.mock.timers.tick(10 * 1000);
+    const rotated = await usage({ poolAccounts: pool1, fetchFn: fetch1 });
+    assert.equal(rotated.user, 'fresh@gmail.com');
+    assert.equal(rotated.windows[0].used, 25);
+    assert.equal(calls1.length, beforeRotationCalls);
+
+    // 2. Failed usage read due to disabled proxy immediately retries when proxy is enabled.
+    const calls2 = [];
+    let proxyEnabled = 0;
+    const pool2 = async () => [{ id: 804, cookie: 'c804', proxy: 'http://127.0.0.1:7890', proxyEnabled, pooled: 1 }];
+    const fetch2 = fakeFetch({ c804: reply(0.4, 0.2) }, calls2, { c804: 'proxied@gmail.com' });
+    assert.match((await usage({ poolAccounts: pool2, fetchFn: fetch2 })).error, /代理已停用/);
+    t.mock.timers.tick(60 * 1000);
+    assert.match((await usage({ poolAccounts: pool2, fetchFn: fetch2 })).error, /代理已停用/);
+    proxyEnabled = 1;
+    t.mock.timers.tick(5 * 1000);
+    const fixedProxy = await usage({ poolAccounts: pool2, fetchFn: fetch2 });
+    assert.equal(fixedProxy.user, 'proxied@gmail.com');
+    assert.equal(fixedProxy.windows[0].used, 40);
+
+    // 3. Stale cached email is busted when session identity (__Secure-1PSID/SAPISID) changes,
+    //    even for a bound account whose sign-in metadata still carries the previous email.
+    const calls3 = [];
+    const oldIdentity = '__Secure-1PSID=ACC1; SAPISID=S1; __Secure-1PSIDTS=t1';
+    const rotatedSameIdentity = '__Secure-1PSID=ACC1; SAPISID=S1; __Secure-1PSIDTS=t2';
+    const newIdentity = '__Secure-1PSID=ACC2; SAPISID=S2; __Secure-1PSIDTS=t3';
+    let currentCookie = oldIdentity;
+    const fetch3 = fakeFetch(
+      { [oldIdentity]: reply(0.1, 0.1), [rotatedSameIdentity]: reply(0.1, 0.1), [newIdentity]: reply(0.2, 0.2) },
+      calls3,
+      { [oldIdentity]: 'first@gmail.com', [rotatedSameIdentity]: 'first@gmail.com', [newIdentity]: 'second@gmail.com' }
+    );
+    const pool3 = async () => [{ id: 805, cookie: currentCookie, pooled: 0 }];
+    const firstCard = await usage({ poolAccounts: pool3, fetchFn: fetch3, account: 805, email: 'first@gmail.com' });
+    assert.equal(firstCard.user, 'first@gmail.com');
+    assert.equal(calls3.filter(c => c.url.endsWith('/app')).length, 0);
+
+    // Routine rotation keeps seeded email without fetching /app.
+    currentCookie = rotatedSameIdentity;
+    assert.equal(await accountEmail({ id: 805, cookie: currentCookie, pooled: 0 }, { fetchFn: fetch3 }), 'first@gmail.com');
+    assert.equal(calls3.filter(c => c.url.endsWith('/app')).length, 0);
+
+    // Replacing the cookie with a different Google account busts the stale email cache and reads /app.
+    currentCookie = newIdentity;
+    t.mock.timers.tick(35 * 1000);
+    const replacedCard = await usage({ poolAccounts: pool3, fetchFn: fetch3, account: 805, email: 'first@gmail.com' });
+    assert.equal(replacedCard.user, 'second@gmail.com');
+    assert.equal(calls3.filter(c => c.url.endsWith('/app')).length, 1);
   });
 });

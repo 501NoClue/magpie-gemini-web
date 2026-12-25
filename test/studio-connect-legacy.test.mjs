@@ -1,8 +1,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
+import { Readable } from 'node:stream';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { openStudioConnect } from '../lib/studio-connect-legacy.mjs';
+import { readJsonBody, sendJsonError } from '../lib/studio/connect-http.mjs';
 
 const ready = { id: 'one@example.invalid', label: 'One', enabled: true, state: 'ready' };
 async function fixture(options = {}) {
@@ -186,5 +188,60 @@ describe('Official connection page user journeys', () => {
       await ui.get('submit').onclick();
       assert.equal((await f.result).account.id, ready.id);
     } finally { f.page.close(); }
+  });
+
+  it('decodes multi-byte UTF-8 JSON split across chunks and drains oversized bodies on 413', async () => {
+    // Split a 3-byte CJK character right across two Buffer chunks.
+    const raw = Buffer.from(JSON.stringify({ id: '测试账号-你好@example.invalid' }), 'utf8');
+    const cjkStart = raw.indexOf(Buffer.from('测', 'utf8'));
+    const splitStream = Readable.from([raw.subarray(0, cjkStart + 1), raw.subarray(cjkStart + 1)]);
+    const decoded = await readJsonBody(splitStream, 4096);
+    assert.deepEqual(decoded, { ok: true, value: { id: '测试账号-你好@example.invalid' } });
+
+    // Oversized stream must drain completely and return 413.
+    let drained = false;
+    const bigStream = new Readable({
+      read() {
+        this.push(Buffer.alloc(3000, 0x61));
+        this.push(Buffer.alloc(3000, 0x62));
+        this.push(null);
+      }
+    });
+    bigStream.on('end', () => { drained = true; });
+    assert.deepEqual(await readJsonBody(bigStream, 4096), { ok: false, status: 413 });
+    assert.equal(drained, true);
+
+    // End-to-end legacy /select with UTF-8 account id, 413 oversized payload, and non-object JSON.
+    const f = await fixture();
+    try {
+      const utf8Account = { id: '用户-测试@example.invalid', label: '测试用户', enabled: true, state: 'ready' };
+      f.setAccounts([utf8Account]);
+      const oversized = await f.request(f.page.url + '/select', {
+        method: 'POST', body: JSON.stringify({ id: 'x'.repeat(5000) })
+      });
+      assert.equal(oversized.status, 413);
+      const nonObject = await f.request(f.page.url + '/select', { method: 'POST', body: 'null' });
+      assert.equal(nonObject.status, 400);
+      const ok = await f.request(f.page.url + '/select', {
+        method: 'POST', body: JSON.stringify({ id: utf8Account.id })
+      });
+      assert.equal(ok.status, 200);
+      assert.equal((await f.result).account.id, utf8Account.id);
+    } finally { f.page.close(); }
+  });
+
+  it('destroys response instead of appending JSON when headers were already sent', () => {
+    let endedWith = null, destroyed = false;
+    const res = {
+      headersSent: true,
+      writableEnded: false,
+      destroyed: false,
+      writeHead() { assert.fail('must not call writeHead after headersSent'); },
+      end(data) { endedWith = data; },
+      destroy() { destroyed = true; this.destroyed = true; }
+    };
+    sendJsonError(res, {}, 502, 'boom');
+    assert.equal(destroyed, true);
+    assert.equal(endedWith, null);
   });
 });

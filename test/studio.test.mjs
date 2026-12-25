@@ -2366,6 +2366,253 @@ describe('AI Studio Plugin & Models Unit Tests', () => {
       setup.remove();
     }
   });
+
+  it('forwardManagedStudio catches getAuth() failures as 401 and forwards init.signal on Request inputs', async () => {
+    const plugin = await AIStudioPlugin({}, { studio: { baseURL: serverURL } });
+    const failingLoader = await plugin.auth.loader(async () => ({
+      type: 'api', key: 'ext-key', metadata: { mode: 'studio', managed: false, baseURL: serverURL }
+    }));
+    let calls = 0;
+    const loader = await plugin.auth.loader(async () => {
+      if (++calls === 1) return { type: 'api', key: 'ext-key', metadata: { mode: 'studio', managed: false, baseURL: serverURL } };
+      throw new Error('vault locked');
+    });
+    const res = await loader.fetch(`${serverURL}/chat/completions`, { method: 'POST', body: '{}' });
+    assert.equal(res.status, 401);
+    const body = await res.json();
+    assert.match(body.error.message, /Authentication loader failed/);
+
+    const controller = new AbortController();
+    controller.abort(new Error('caller cancelled'));
+    const req = new Request(`${serverURL}/chat/completions`, { method: 'POST', body: '{}' });
+    await assert.rejects(failingLoader.fetch(req, { signal: controller.signal }), /caller cancelled|AbortError/);
+  });
+
+  it('overlapping card abort neither cancels peer verification nor imposes 10-minute backoff', async () => {
+    const setup = standInSetup('managed-key');
+    const account = { id: 'abort-peer@example.com', enabled: true, state: 'restricted', verification_required: true };
+    const route = `/api/accounts/${encodeURIComponent(account.id)}/refresh`;
+    let refreshHits = 0;
+    let releaseRefresh;
+    let enteredRefresh;
+    try {
+      serverResponses['/api/accounts'] = accountsResponse([account]);
+      serverResponses[route] = async (_req, res) => {
+        refreshHits++;
+        if (refreshHits === 1) {
+          enteredRefresh?.();
+          await new Promise(resolve => { releaseRefresh = resolve; });
+        }
+        res.writeHead(200, jsonHeaders);
+        res.end(JSON.stringify({ account: { id: account.id, enabled: true, state: 'ready' } }));
+      };
+      const plugin = await AIStudioPlugin({}, { studio: { baseURL: serverURL } });
+      const read = (metadata, signal) => plugin.auth.usage(async () => ({
+        type: 'api', key: 'managed-key', metadata: { mode: 'studio', managed: true, baseURL: serverURL, ...metadata }
+      }), {}, signal ? { signal } : undefined);
+
+      // Case 1: Card A aborts while Card B shares the same check -> Card B still gets recovered account.
+      const entered = new Promise(resolve => { enteredRefresh = resolve; });
+      const ctrlA = new AbortController();
+      const cardA = read({ account: account.id }, ctrlA.signal);
+      await entered;
+      const cardB = read({ accounts: [account.id] });
+      await new Promise(r => setTimeout(r, 20));
+      ctrlA.abort();
+      const resA = await cardA;
+      assert.match(resA.error, /验证/);
+      releaseRefresh();
+      const resB = await cardB;
+      assert.equal(resB.error, undefined, 'peer card must not be aborted when first caller aborts');
+      assert.equal(refreshHits, 1);
+
+      // Case 2: Single card aborts -> no 10-minute backoff; next call immediately re-probes.
+      const account2 = { id: 'abort-solo@example.com', enabled: true, state: 'restricted', verification_required: true };
+      const route2 = `/api/accounts/${encodeURIComponent(account2.id)}/refresh`;
+      let soloHits = 0;
+      const ctrlSolo = new AbortController();
+      serverResponses['/api/accounts'] = accountsResponse([account2]);
+      serverResponses[route2] = (_req, res) => {
+        soloHits++;
+        if (soloHits === 1) {
+          ctrlSolo.abort();
+          return;
+        }
+        res.writeHead(200, jsonHeaders);
+        res.end(JSON.stringify({ account: { id: account2.id, enabled: true, state: 'ready' } }));
+      };
+      const aborted = await read({ account: account2.id }, ctrlSolo.signal);
+      assert.match(aborted.error, /验证/);
+      const retry = await read({ account: account2.id });
+      assert.equal(soloHits, 2, 'aborted verification must not trigger a 10-minute backoff');
+      assert.equal(retry.error, undefined);
+      delete serverResponses[route2];
+    } finally {
+      releaseRefresh?.();
+      delete serverResponses['/api/accounts'];
+      delete serverResponses[route];
+      setup.remove();
+    }
+  });
+
+  it('imageModels:false catalog listing does not poison imageModels:true aspect-ratio lookup', async () => {
+    const imgCatalog = {
+      object: 'list',
+      data: [
+        {
+          id: 'gemini-2.5-pro',
+          supported_generation_methods: ['generateContent'],
+          capabilities: { chat_model: true }
+        },
+        {
+          id: 'gemini-2.5-flash-image',
+          supported_generation_methods: ['generateContent'],
+          capabilities: { chat_model: true, image_route: true },
+          capability_options: { image_aspect_ratios: ['1:1', '16:9'] }
+        }
+      ]
+    };
+    const key = 'catalog-isolation-key';
+    const savedModels = serverResponses['/v1/models'];
+    const savedGen = serverResponses['/v1beta/models/gemini-2.5-flash-image:generateContent'];
+    try {
+      serverResponses['/v1/models'] = { status: 200, headers: jsonHeaders, body: JSON.stringify(imgCatalog) };
+      serverResponses['/v1beta/models/gemini-2.5-flash-image:generateContent'] = {
+        status: 200, headers: jsonHeaders, body: JSON.stringify({ candidates: [{ content: { parts: [{ text: 'ok' }] } }] })
+      };
+      const noImgOpts = studioSettings({ studio: { baseURL: serverURL, imageModels: false } });
+      await listStudioModels({ baseURL: serverURL, key }, noImgOpts);
+
+      const imgPlugin = await AIStudioPlugin({}, { studio: { baseURL: serverURL, imageModels: true } });
+      const loader = await imgPlugin.auth.loader(async () => ({
+        type: 'api', key, metadata: { mode: 'studio', managed: false, baseURL: serverURL }
+      }));
+      const res = await loader.fetch(`${serverURL}/models/gemini-2.5-flash-image:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'draw a cat 16:9' }] }] })
+      });
+      assert.equal(res.status, 200);
+    } finally {
+      serverResponses['/v1/models'] = savedModels;
+      if (savedGen === undefined) delete serverResponses['/v1beta/models/gemini-2.5-flash-image:generateContent'];
+      else serverResponses['/v1beta/models/gemini-2.5-flash-image:generateContent'] = savedGen;
+    }
+  });
+
+  it('proxyNote queries /api/config once per note (not duplicated by eager t())', async () => {
+    const setup = standInSetup('managed-key');
+    const savedCfg = serverResponses['/api/config'];
+    try {
+      serverResponses['/api/config'] = { status: 200, headers: jsonHeaders, body: JSON.stringify({ proxy: '', active_proxy: '' }) };
+      const plugin = await AIStudioPlugin({}, { studio: { baseURL: serverURL } });
+      const browser = plugin.auth.methods[1];
+      const before = serverRequests.length;
+      const pending = await browser.authorize({});
+      assert.equal(pending.method, 'auto');
+      const configHits = serverRequests.slice(before).filter(r => r.url === '/api/config').length;
+      assert.equal(configHits, 1, 'proxyNote should query /api/config only once');
+    } finally {
+      if (savedCfg === undefined) delete serverResponses['/api/config'];
+      else serverResponses['/api/config'] = savedCfg;
+      setup.remove();
+    }
+  });
+
+  it('browserMethod selecting an existing ready account triggers afterLogin to start generation', async () => {
+    const setup = standInSetup('managed-key');
+    const savedStatus = serverResponses['/api/status'];
+    const savedStart = serverResponses['/api/control/start'];
+    let startedGen = false;
+    let controlStartCalled;
+    try {
+      serverResponses['/api/accounts'] = accountsResponse(POOL);
+      serverResponses['/api/status'] = (_req, res) => {
+        res.writeHead(200, jsonHeaders);
+        res.end(JSON.stringify({
+          version: STUDIO_VERSION,
+          running: startedGen,
+          ready: startedGen,
+          state: startedGen ? 'RUNNING' : 'STOPPED',
+          accounts: { total: 2, ready: 1, busy: 0, cooldown: 0, auth_required: 1 }
+        }));
+      };
+      serverResponses['/api/control/start'] = (_req, res) => {
+        startedGen = true;
+        controlStartCalled?.();
+        res.writeHead(200, jsonHeaders);
+        res.end(JSON.stringify({ ok: true }));
+      };
+      const plugin = await AIStudioPlugin({}, { studio: { baseURL: serverURL } });
+      await ensureStudio({ dataDir: tempStudioDataDir }).catch(() => {});
+      startedGen = false;
+      const startCalled = new Promise(resolve => { controlStartCalled = resolve; });
+      const browser = plugin.auth.methods[1];
+      const flow = await browser.authorize({ account: 'a@example.com' });
+      const signed = await flow.callback();
+      assert.equal(signed.type, 'success');
+      assert.equal(signed.metadata.account, 'a@example.com');
+      await Promise.race([
+        startCalled,
+        new Promise((_, rej) => setTimeout(() => rej(new Error('afterLogin did not start generation')), 2000))
+      ]);
+      assert.equal(startedGen, true);
+    } finally {
+      await ensureStudio({ dataDir: tempStudioDataDir }).catch(() => {});
+      delete serverResponses['/api/accounts'];
+      if (savedStatus === undefined) delete serverResponses['/api/status'];
+      else serverResponses['/api/status'] = savedStatus;
+      if (savedStart === undefined) delete serverResponses['/api/control/start'];
+      else serverResponses['/api/control/start'] = savedStart;
+      setup.remove();
+    }
+  });
+
+  it('recheckVerification evicts aborted entry synchronously so a concurrent peer never joins an aborted check', async () => {
+    const setup = standInSetup('managed-key');
+    const account = { id: 'abort-race@example.com', enabled: true, state: 'restricted', verification_required: true };
+    const route = `/api/accounts/${encodeURIComponent(account.id)}/refresh`;
+    let refreshHits = 0;
+    let firstEntered;
+    const firstReached = new Promise(resolve => { firstEntered = resolve; });
+    let holdFirst;
+    try {
+      serverResponses['/api/accounts'] = accountsResponse([account]);
+      serverResponses[route] = async (_req, res) => {
+        const hit = ++refreshHits;
+        if (hit === 1) {
+          firstEntered();
+          // Keep the first response open past abort so Card B arrives before hit 1 settles.
+          await new Promise(resolve => { holdFirst = resolve; });
+          res.writeHead(200, jsonHeaders);
+          res.end(JSON.stringify({ account }));
+          return;
+        }
+        res.writeHead(200, jsonHeaders);
+        res.end(JSON.stringify({ account: { id: account.id, enabled: true, state: 'ready' } }));
+      };
+      const plugin = await AIStudioPlugin({}, { studio: { baseURL: serverURL } });
+      const read = (metadata, signal) => plugin.auth.usage(async () => ({
+        type: 'api', key: 'managed-key', metadata: { mode: 'studio', managed: true, baseURL: serverURL, ...metadata }
+      }), {}, signal ? { signal } : undefined);
+
+      const ctrlA = new AbortController();
+      const cardA = read({ account: account.id }, ctrlA.signal);
+      await firstReached;
+      // Abort Card A and immediately launch Card B in the same turn before Card A's promise settles.
+      ctrlA.abort();
+      const cardB = read({ accounts: [account.id] });
+      const [resA, resB] = await Promise.all([cardA, cardB]);
+      assert.match(resA.error, /验证/);
+      assert.equal(resB.error, undefined, 'Card B must start a fresh refresh instead of joining Card A aborted entry');
+      assert.equal(refreshHits, 2);
+    } finally {
+      holdFirst?.();
+      delete serverResponses['/api/accounts'];
+      delete serverResponses[route];
+      setup.remove();
+    }
+  });
 });
 
 describe('AI Studio sign-in contract for Agent2API and Magpie', () => {
@@ -2441,3 +2688,4 @@ describe('AI Studio sign-in contract for Agent2API and Magpie', () => {
     }
   });
 });
+

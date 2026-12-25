@@ -661,19 +661,28 @@ export function checkGuardrails({ rootDir = REPO_ROOT } = {}) {
   for (const rel of allCodeFiles) {
     const specs = extractModuleSpecifiers(readCached(rel));
     const isRuntime = rel === 'index.mjs' || rel.startsWith('lib/');
+    const isShared = rel.startsWith('lib/shared/');
+    const isNative = /^lib\/native(?:-[^/]+)?\.mjs$/.test(rel);
     const isScript = rel.startsWith('scripts/');
 
     for (const { specifier, line } of specs) {
       if (specifier.startsWith('.')) {
         const target = resolveRelativeTarget(root, rel, specifier);
         const escapesRoot = target.rel.startsWith('..') || path.isAbsolute(target.rel);
-        if (escapesRoot || (isRuntime && !target.rel.startsWith('lib/')) || (isScript && target.rel.startsWith('test/'))) {
+        const sharedUpward = isShared && !(target.rel.startsWith('lib/shared/') || target.rel === 'lib/proc.mjs' || target.rel === 'lib/i18n.mjs');
+        const nativeIntoStudio = isNative && (target.rel.startsWith('lib/studio/') || target.rel.startsWith('lib/studio-') || target.rel === 'lib/studio.mjs');
+        if (escapesRoot || (isRuntime && !target.rel.startsWith('lib/')) || sharedUpward || nativeIntoStudio || (isScript && target.rel.startsWith('test/'))) {
+          const fix = sharedUpward
+            ? 'Keep lib/shared/ as the lowest foundation layer (only import lib/shared/, lib/proc.mjs, or lib/i18n.mjs).'
+            : nativeIntoStudio
+              ? 'Keep lib/native*.mjs decoupled from Studio modules; put shared helpers in lib/shared/.'
+              : 'Keep runtime logic in lib/ and never import scripts/ or test/ from runtime modules (or test/ from scripts/).';
           violations.push({
             rule: 'layer-boundary',
             file: rel,
             line,
             message: `Disallowed cross-layer import "${specifier}" -> "${target.rel}".`,
-            fix: 'Keep runtime logic in lib/ and never import scripts/ or test/ from runtime modules (or test/ from scripts/).'
+            fix
           });
         }
         continue;

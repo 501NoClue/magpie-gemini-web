@@ -11,7 +11,7 @@ import { AIStudioPlugin, accountUsage, poolUsage, cooldownWindows } from '../lib
 import { openStudioConnect as openLegacyConnect } from '../lib/studio-connect-legacy.mjs';
 import { explainProxyFailure } from '../lib/setup.mjs';
 import {
-  currentLocale, detectLocale, magpieSettingsPath, sysLocale, t, textFor, withLocale
+  currentLocale, detectLocale, embedJson, escapeHtml, magpieSettingsPath, normalizeLang, sysLocale, t, textFor, withLocale
 } from '../lib/i18n.mjs';
 
 const CJK = /[\u3400-\u9fff]/;
@@ -60,6 +60,63 @@ describe('plugin UI locale', () => {
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it('normalizes case, underscore, and region variants in normalizeLang and rejects unknown tags', () => {
+    assert.equal(normalizeLang('EN'), 'en');
+    assert.equal(normalizeLang('en_US'), 'en');
+    assert.equal(normalizeLang('en-GB'), 'en');
+    assert.equal(normalizeLang('ZH'), 'zh');
+    assert.equal(normalizeLang('zh_CN'), 'zh');
+    assert.equal(normalizeLang('ZH-TW'), 'zh-TW');
+    assert.equal(normalizeLang('zh_tw'), 'zh-TW');
+    assert.equal(normalizeLang('zh_TW'), 'zh-TW');
+    assert.equal(normalizeLang('zh-Hant'), 'zh-TW');
+    assert.equal(normalizeLang('zh_Hant_TW'), 'zh-TW');
+    assert.equal(normalizeLang('zh-HK'), 'zh-TW');
+    assert.equal(normalizeLang('JA_JP'), 'ja');
+    assert.equal(normalizeLang('DE-DE'), 'de');
+
+    assert.equal(normalizeLang(''), '');
+    assert.equal(normalizeLang(null), '');
+    assert.equal(normalizeLang(undefined), '');
+    assert.equal(normalizeLang('system'), '');
+    assert.equal(normalizeLang('SYSTEM'), '');
+    assert.equal(normalizeLang('fr'), '');
+    assert.equal(normalizeLang('fr_FR'), '');
+    assert.equal(normalizeLang('english'), '');
+    assert.equal(normalizeLang('en-'), '');
+    assert.equal(normalizeLang('en--US'), '');
+
+    const root = tempDir();
+    try {
+      const magpie = path.join(root, 'magpie');
+      fs.mkdirSync(magpie);
+      const file = path.join(magpie, 'settings.json');
+      for (const [saved, expected] of [['EN', 'en'], ['ZH-TW', 'zh-TW'], ['zh_tw', 'zh-TW'], ['en_US', 'en']]) {
+        fs.writeFileSync(file, JSON.stringify({ lang: saved }));
+        assert.equal(detectLocale(env({ XDG_CONFIG_HOME: root, LANG: 'ja_JP.UTF-8' })), expected, saved);
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('safely serializes undefined in embedJson and escapes HTML entities', () => {
+    assert.equal(embedJson(undefined), 'null');
+    assert.equal(embedJson(() => {}), 'null');
+    assert.equal(embedJson(null), 'null');
+    assert.equal(embedJson(false), 'false');
+    assert.equal(embedJson(0), '0');
+    assert.equal(embedJson(''), '""');
+    assert.equal(
+      embedJson({ html: '</script>&\u2028\u2029' }),
+      '{"html":"\\u003c/script\\u003e\\u0026\\u2028\\u2029"}'
+    );
+    assert.equal(
+      escapeHtml(`<a href="x" data-x='y'>&</a>`),
+      '&lt;a href=&quot;x&quot; data-x=&#39;y&#39;&gt;&amp;&lt;/a&gt;'
+    );
   });
 
   it('honors MAGPIE_PLUGIN_LOCALE outside the test runner', () => {

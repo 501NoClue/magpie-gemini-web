@@ -366,4 +366,49 @@ describe('User-managed AIStudio2API', () => {
     assert.match((await cli('use-default')).stdout, /Default local AIStudio2API directory selected/);
     assert.equal(fs.readFileSync(f.bin, 'utf8'), 'user version one');
   });
+
+  it('stopStudio falls back to /proc discovery on Linux when lsof/ss are unavailable and cleanStudio terminates deleted-binary processes', { skip: process.platform !== 'linux', timeout: 30000 }, async t => {
+    const f = fixture(t);
+    const local = ensureStudioConfig(f.dataDir, '', { port: await pickStudioPort(0) });
+    const bin = binaryPath(f.dataDir);
+    fs.mkdirSync(path.dirname(bin), { recursive: true });
+    fs.copyFileSync(process.execPath, bin, fs.constants.COPYFILE_FICLONE);
+
+    // 1. Minimal Linux container without lsof/ss: stopStudio with missing backend.pid recovers via /proc
+    const child = await startStandIn(bin, f.dataDir, local.port);
+    const exec = childProcess.execFileSync;
+    const blockTools = t.mock.method(childProcess, 'execFileSync', (cmd, args, opts) => {
+      if (cmd === 'lsof' || cmd === 'ss') throw Object.assign(new Error(`spawnSync ${cmd} ENOENT`), { code: 'ENOENT' });
+      return exec(cmd, args, opts);
+    });
+    syncBuiltinESMExports();
+    try {
+      fs.rmSync(path.join(f.dataDir, 'backend.pid'), { force: true });
+      const stopped = await stopStudio({ dataDir: f.dataDir, fetchFn: nodeFetch });
+      assert.equal(stopped.stopped, true);
+    } finally {
+      blockTools.mock.restore();
+      syncBuiltinESMExports();
+      await endChild(child);
+    }
+
+    // 2. cleanStudio still terminates a managed process ignoring SIGTERM even after its binary path was deleted
+    const stubborn = spawn(bin, ['-e', `process.on('SIGTERM', () => {}); process.send('ready'); setInterval(() => {}, 1000);`, '--', `-auth=${path.join(f.dataDir, 'auth')}`], {
+      cwd: f.dataDir, stdio: ['ignore', 'ignore', 'ignore', 'ipc']
+    });
+    await new Promise((resolve, reject) => {
+      stubborn.once('message', resolve);
+      stubborn.once('exit', () => reject(new Error('stubborn fixture exited early')));
+    });
+    try {
+      fs.writeFileSync(path.join(f.dataDir, 'backend.pid'), `${stubborn.pid}\n`);
+      fs.rmSync(bin, { force: true }); // Binary unlinked while process is still alive
+      const cleaned = await cleanStudio({ dataDir: f.dataDir, fetchFn: offline });
+      assert.equal(cleaned.stopped, true);
+      assert.equal(cleaned.cleaned, true);
+    } finally {
+      await endChild(stubborn);
+    }
+  });
 });
+

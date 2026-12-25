@@ -1203,4 +1203,88 @@ describe('proxy pool cooldown recovery', { concurrency: false }, () => {
     assert.match(unmanaged, /fallback_direct/);
     assert.match(unmanaged, /测试模型/);
   });
+
+  it('isolates cooldown holds per origin so a second origin does not clobber the first', async () => {
+    const setupA = { origin: 'http://127.0.0.1:18083', adminToken: 'adm-test' };
+    const setupB = { origin: 'http://127.0.0.1:18084', adminToken: 'adm-test' };
+    const pools = {
+      [setupA.origin]: [{ id: 1, url: 'http://127.0.0.1:1', enabled: true, fail_count: 6 }],
+      [setupB.origin]: [{ id: 2, url: 'http://127.0.0.1:2', enabled: true, fail_count: 6 }]
+    };
+    const multiFetch = async (url, init) => {
+      const parsed = new URL(url);
+      const list = pools[parsed.origin] || [];
+      if (parsed.pathname === '/admin/api/proxies' && init.method === 'GET') {
+        return Response.json({ items: list });
+      }
+      const m = parsed.pathname.match(/^\/admin\/api\/proxies\/(\d+)\/reset$/);
+      if (m && init.method === 'POST') {
+        const item = list.find(p => p.id === Number(m[1]));
+        if (item) item.fail_count = 0;
+        return Response.json({ ok: true });
+      }
+      return Response.json({ error: 'unexpected' }, { status: 500 });
+    };
+
+    const t0 = 50_000;
+    assert.equal((await recoverCooledProxies(setupA, { fetchFn: multiFetch, now: t0 })).action, 'reset');
+    pools[setupA.origin][0].fail_count = 6;
+    assert.equal((await recoverCooledProxies(setupB, { fetchFn: multiFetch, now: t0 + 100 })).action, 'reset');
+    // Origin A must remain held inside its backoff despite origin B resetting.
+    assert.equal((await recoverCooledProxies(setupA, { fetchFn: multiFetch, now: t0 + 200 })).action, 'held');
+  });
 });
+
+describe('Wave 2B setup regressions: cookie/proxy parsing & duplicate account deduplication', () => {
+  it('preserves trailing quoted cookie values, strips quotes after cookie: prefix, handles tabs in headers, and rejects empty-host socks5://', () => {
+    assert.equal(parseCookieInput(`${SIGNED_IN}; FOO="bar"`), `${SIGNED_IN}; FOO="bar"`);
+    assert.equal(parseCookieInput(`cookie: "${SIGNED_IN}"`), SIGNED_IN);
+    assert.equal(parseCookieInput(SIGNED_IN.replace('; ', ';\t')), SIGNED_IN);
+    assert.equal(parseCookieInput(JSON.stringify({ cookie: `cookie: ${SIGNED_IN}` })), SIGNED_IN);
+    assert.throws(() => validateProxyURL('socks5://'), /代理地址/);
+    assert.throws(() => validateProxyURL('socks5h://'), /代理地址/);
+  });
+
+  it('deduplicates same-session and same-email rows after verification without deleting other authuser indices (#136)', async () => {
+    const setup = { origin: 'http://127.0.0.1:18099', adminToken: 'adm' };
+    const deleted = [];
+    const fetchFn = async (url, init) => {
+      const pathname = new URL(url).pathname;
+      if (pathname === '/') return Response.json(LOGIN_CAPABILITIES);
+      if (pathname === '/admin/api/cookies' && init.method === 'POST') return Response.json({ id: 9 });
+      if (pathname === '/admin/api/cookies/9/check' && init.method === 'POST') return Response.json({ ok: true, detail: 'ok' });
+      if (pathname === '/admin/api/cookies' && init.method === 'GET') {
+        return Response.json({
+          items: [
+            { id: 1, label: 'alice@gmail.com', authuser: 0, sapisid_tail: 'OLD1', status: 'enabled' },
+            { id: 2, label: 'other@gmail.com', authuser: 4, sapisid_tail: 'APIS', status: 'enabled' },
+            { id: 9, label: 'alice@gmail.com', authuser: 0, sapisid_tail: 'NEW9', status: 'enabled' }
+          ]
+        });
+      }
+      const del = pathname.match(/^\/admin\/api\/cookies\/(\d+)$/);
+      if (del && init.method === 'DELETE') {
+        deleted.push(Number(del[1]));
+        return Response.json({ ok: true });
+      }
+      return Response.json({ error: 'not found' }, { status: 404 });
+    };
+
+    const existingAccounts = [
+      { id: 1, label: 'alice@gmail.com', authuser: 0, cookie: SIGNED_IN.replace('SAPISID=v-SAPISID', 'SAPISID=expired-OLD1') },
+      { id: 2, label: 'other@gmail.com', authuser: 4, cookie: SIGNED_IN },
+      { id: 3, label: 'Magpie 2026-10-01', authuser: 0, cookie: SIGNED_IN }
+    ];
+    const res = await importCookie(setup, SIGNED_IN, {
+      authuser: 0,
+      email: 'alice@gmail.com',
+      deduplicate: true,
+      existingAccounts,
+      fetchFn
+    });
+    assert.equal(res.id, 9);
+    assert.deepEqual(deleted.sort((a, b) => a - b), [1, 3], 'must delete same-email (#1) and same-session+authuser (#3), keeping different authuser (#2)');
+    assert.deepEqual(res.replacedIds.sort((a, b) => a - b), [1, 3]);
+  });
+});
+

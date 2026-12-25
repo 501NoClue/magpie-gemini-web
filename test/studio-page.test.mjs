@@ -44,12 +44,15 @@ describe('Sign-in progress page', () => {
     await assert.rejects(get(page.url, '/'), /ECONNREFUSED/, 'closed');
   });
 
-  it('says why when the status can\'t be read', async () => {
+  it('says why when the status can\'t be read and rejects non-GET requests', async () => {
     const page = await openProgressPage(() => { throw new Error('no status'); });
     try {
-      const res = await get(page.url, `${new URL(page.url).pathname}/status`);
+      const token = new URL(page.url).pathname;
+      const res = await get(page.url, `${token}/status`);
       assert.equal(res.status, 500);
       assert.deepEqual(JSON.parse(res.body), { error: 'no status' });
+      const postRes = await fetch(page.url, { method: 'POST' });
+      assert.equal(postRes.status, 404);
     } finally {
       page.close();
     }

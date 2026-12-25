@@ -1,6 +1,6 @@
 {
   "version": "4.37.0-magpie.4",
-  "repository": "BUKOWSKIREAL/magpie-gemini-web",
+  "repository": "501NoClue/magpie-gemini-web",
   "tag": "backend-v4.37.0-magpie.4",
   "upstream": {
     "repository": "https://github.com/zexadev/gemini-web2api-go.git",

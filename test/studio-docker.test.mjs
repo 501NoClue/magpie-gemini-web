@@ -503,4 +503,47 @@ describe('studioImportCookie & Docker headless login flows', () => {
       await server.close();
     }
   });
+
+  it('studioImportCookie and cookieMethod preserve authuser from JSON cookie paste when prompt authuser is blank', async () => {
+    const studioDir = createTempDir('magpie-studio-json-authuser-');
+    tempDirs.push(studioDir);
+    process.env.AI_STUDIO_DATA_DIR = studioDir;
+    process.env.DOCKER_CONTAINER = '1';
+
+    const imported = [];
+    const server = makeFakeStudioServer({ onImport: body => imported.push(body) });
+    const local = await server.start();
+    fs.writeFileSync(path.join(studioDir, 'config.json'), JSON.stringify({
+      version: 1,
+      autoUpdate: false,
+      port: local.port,
+      apiKey: local.apiKey,
+      adminUsername: local.adminUsername,
+      adminPassword: local.adminPassword,
+      backend: { mode: 'user', binaryPath: process.execPath }
+    }) + '\n', { mode: 0o600 });
+
+    try {
+      const jsonWithAuthuser = JSON.stringify({ cookie: `Cookie: ${SAMPLE_COOKIE}`, authuser: 4 });
+      await studioImportCookie(local, jsonWithAuthuser, { pollMs: 10 });
+      assert.equal(imported.at(-1).items[0].auth_user, 4);
+      assert.equal(imported.at(-1).items[0].cookies, SAMPLE_COOKIE);
+
+      // Explicit authuser overrides JSON authuser
+      await studioImportCookie(local, jsonWithAuthuser, { authuser: '2', pollMs: 10 });
+      assert.equal(imported.at(-1).items[0].auth_user, 2);
+
+      // Through AIStudioPlugin cookieMethod with blank authuser prompt
+      const plugin = await AIStudioPlugin({}, { studio: { baseURL: local.baseURL } });
+      const cookieMethod = plugin.auth.methods[0];
+      const flow = await cookieMethod.authorize({ proxy: '', authuser: '' });
+      const res = await flow.callback(jsonWithAuthuser);
+      assert.equal(res.type, 'success');
+      assert.equal(imported.at(-1).items[0].auth_user, 4);
+    } finally {
+      await ensureStudio({ dataDir: studioDir }).catch(() => {});
+      await server.close();
+    }
+  });
 });
+

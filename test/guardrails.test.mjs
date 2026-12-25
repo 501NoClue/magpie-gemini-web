@@ -181,4 +181,31 @@ describe('Static guardrails', () => {
     assert.equal(docViolations.length, 1);
     assert.match(docViolations[0].message, /scripts\/does-not-exist\.mjs/);
   });
+
+  it('enforces guardrails recursively under nested lib/ subdirectories and blocks lib/shared upward or lib/native->studio imports', t => {
+    const root = makeTempRepo(t);
+    fs.mkdirSync(path.join(root, 'lib', 'shared'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'lib', 'studio'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'lib', 'i18n.mjs'), 'export const t = s => s;\n');
+    fs.writeFileSync(path.join(root, 'lib', 'studio', 'helper.mjs'), 'export const x = 1;\n');
+    fs.writeFileSync(path.join(root, 'lib', 'shared', 'ok.mjs'), "import { processAlive } from '../proc.mjs';\nimport { t } from '../i18n.mjs';\nexport { processAlive, t };\n");
+    assert.equal(checkGuardrails({ rootDir: root }).ok, true);
+
+    fs.writeFileSync(path.join(root, 'lib', 'shared', 'bad.mjs'), "import { x } from '../studio/helper.mjs';\nprocess.kill(1, 0);\nexport { x };\n");
+    fs.writeFileSync(path.join(root, 'lib', 'native-lifecycle.mjs'), "import { x } from './studio/helper.mjs';\nexport { x };\n");
+    const result = checkGuardrails({ rootDir: root });
+    assert.equal(result.ok, false);
+
+    const boundary = result.violations.filter(v => v.rule === 'layer-boundary');
+    assert.equal(boundary.length, 2);
+    assert.equal(boundary[0].file, 'lib/native-lifecycle.mjs');
+    assert.match(boundary[0].fix, /decoupled from Studio/);
+    assert.equal(boundary[1].file, 'lib/shared/bad.mjs');
+    assert.match(boundary[1].fix, /lowest foundation layer/);
+
+    const killZero = result.violations.filter(v => v.rule === 'no-raw-kill-zero');
+    assert.equal(killZero.length, 1);
+    assert.equal(killZero[0].file, 'lib/shared/bad.mjs');
+    assert.equal(killZero[0].line, 2);
+  });
 });

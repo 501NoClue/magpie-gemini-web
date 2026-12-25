@@ -1,6 +1,6 @@
 {
   "version": "0.3.7-magpie.1",
-  "repository": "BUKOWSKIREAL/magpie-gemini-web",
+  "repository": "501NoClue/magpie-gemini-web",
   "tag": "studio-v0.3.7-magpie.1",
   "goVersion": "1.27.1",
   "toolchains": {

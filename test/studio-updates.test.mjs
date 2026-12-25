@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import childProcess, { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import http from 'node:http';
 import { ensureStudioConfig, binaryPath, setStudioAutoUpdate } from '../lib/studio-native.mjs';
 import { acquireStudioUse, holdStudioResponse, newerStudioRelease, updateStudioAutomatically, watchStudioUpdates } from '../lib/studio-updates.mjs';
+import { resolveStudioRelease } from '../lib/studio-upstream.mjs';
 import { officialArchive } from './helpers/studio-official.mjs';
 
 let root, archive;
@@ -347,5 +348,259 @@ describe('Automatic official backend updates', () => {
     }
     assert.equal((await f.run()).state, 'current');
     assert.equal(fs.readdirSync(f.dataDir).filter(n => n.startsWith('.studio-use.')).length, 0);
+  });
+
+  it('lazy-initializes ownStart inside live() before record() is ever called', { timeout: 20000 }, async t => {
+    const f = fixture(t);
+    const script = path.join(f.dataDir, 'fresh-updater.mjs');
+    fs.writeFileSync(script, `
+      import fs from 'node:fs';
+      import path from 'node:path';
+      import { updateStudioAutomatically } from ${JSON.stringify(new URL('../lib/studio-updates.mjs', import.meta.url).href)};
+      const dataDir = process.argv[2];
+      // Write a stale use lease carrying THIS process's PID with a previous boot identity,
+      // then invoke updateStudioAutomatically without ever calling acquireStudioUse/record() first.
+      const stale = path.join(dataDir, '.studio-use.' + process.pid + '.stale.json');
+      fs.writeFileSync(stale, JSON.stringify({ pid: process.pid, started: 'stale-previous-boot', token: 'stale' }));
+      const result = await updateStudioAutomatically({
+        dataDir,
+        force: true,
+        fetchFn: async (url) => {
+          const str = String(url);
+          if (str.includes('api.github.com')) {
+            return Response.json({
+              tag_name: 'v0.3.7',
+              assets: [
+                'darwin-arm64.tar.gz', 'darwin-amd64.tar.gz', 'linux-arm64.tar.gz', 'linux-amd64.tar.gz', 'windows-amd64.zip'
+              ].map(t => ({
+                name: 'aistudio2api-v0.3.7-' + t,
+                digest: 'sha256:' + 'a'.repeat(64),
+                browser_download_url: 'https://github.com/Mag1cFall/AIStudio2API/releases/download/v0.3.7/aistudio2api-v0.3.7-' + t
+              }))
+            });
+          }
+          const p = new URL(str).pathname;
+          if (p === '/api/auth/login') return new Response('{}', { headers: { 'Set-Cookie': 'aistudio_admin=fixture; Path=/' } });
+          if (p === '/api/status') return Response.json({ version: 'v0.3.7', running: true, ready: false, state: 'RUNNING', active_requests: 0, accounts: { total: 0, busy: 0 }, camoufox: { ready: false, preparing: false } });
+          if (p === '/api/accounts/tasks') return Response.json({ tasks: [] });
+          if (p === '/api/update') return Response.json({ updating: false, current: 'v0.3.7' });
+          throw new Error('unexpected ' + p);
+        }
+      });
+      console.log(JSON.stringify({ result, staleExists: fs.existsSync(stale) }));
+    `);
+    const child = spawn(process.execPath, [script, f.dataDir], {
+      stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true
+    });
+    let out = '', err = '';
+    child.stdout.on('data', d => { out += d; });
+    child.stderr.on('data', d => { err += d; });
+    const [code] = await once(child, 'exit');
+    assert.equal(code, 0, err);
+    const parsed = JSON.parse(out.trim());
+    assert.equal(parsed.result.state, 'current');
+    assert.equal(parsed.staleExists, false);
+  });
+
+  it('preserves fresh corrupt/0-byte locks but reclaims unparseable locks older than 30s', async t => {
+    const f = fixture(t);
+    const corrupt = path.join(f.dataDir, '.automatic-update.corrupt.lock');
+    fs.writeFileSync(corrupt, '');
+    // Fresh 0-byte lock (simulating in-progress write) must still block.
+    await assert.rejects(acquireStudioUse({ dataDir: f.dataDir, timeoutMs: 30 }), /finishing an automatic update/);
+    assert.equal(fs.existsSync(corrupt), true);
+
+    // Backdate mtime by 35 seconds -> must be reclaimed via content-checked unlink.
+    const oldTime = new Date(Date.now() - 35_000);
+    fs.utimesSync(corrupt, oldTime, oldTime);
+    (await acquireStudioUse({ dataDir: f.dataDir, timeoutMs: 500 }))();
+    assert.equal(fs.existsSync(corrupt), false);
+
+    // Content-checked race: if an aged corrupt file is rewritten to valid live JSON before unlink, keep it.
+    const raced = path.join(f.dataDir, '.automatic-update.raced.lock');
+    fs.writeFileSync(raced, '{truncated');
+    fs.utimesSync(raced, oldTime, oldTime);
+    const origRead = fs.readFileSync;
+    let reads = 0;
+    fs.readFileSync = function(file, ...args) {
+      if (file === raced && ++reads === 2) {
+        fs.writeFileSync(raced, JSON.stringify({ pid: process.pid }));
+      }
+      return origRead.call(this, file, ...args);
+    };
+    try {
+      await assert.rejects(acquireStudioUse({ dataDir: f.dataDir, timeoutMs: 30 }), /finishing an automatic update/);
+      assert.equal(fs.existsSync(raced), true);
+    } finally {
+      fs.readFileSync = origRead;
+    }
+  });
+
+  it('releases lease immediately in holdStudioResponse when body is null, consumed, or locked', async t => {
+    const f = fixture(t);
+    // null body (e.g. 204)
+    holdStudioResponse(new Response(null, { status: 204 }), await acquireStudioUse({ dataDir: f.dataDir }));
+    assert.equal(fs.readdirSync(f.dataDir).filter(n => n.startsWith('.studio-use.')).length, 0);
+
+    // already consumed body (bodyUsed === true)
+    const consumed = new Response('already read');
+    assert.equal(await consumed.text(), 'already read');
+    assert.equal(consumed.bodyUsed, true);
+    holdStudioResponse(consumed, await acquireStudioUse({ dataDir: f.dataDir }));
+    assert.equal(fs.readdirSync(f.dataDir).filter(n => n.startsWith('.studio-use.')).length, 0);
+
+    // locked body
+    const locked = new Response(new ReadableStream({ start() {} }));
+    const reader = locked.body.getReader();
+    try {
+      holdStudioResponse(locked, await acquireStudioUse({ dataDir: f.dataDir }));
+      assert.equal(fs.readdirSync(f.dataDir).filter(n => n.startsWith('.studio-use.')).length, 0);
+    } finally {
+      reader.releaseLock();
+    }
+  });
+
+  it('does not eagerly read unconsumed 0-chunk streams and allows GC to reclaim abandoned leases', { timeout: 15000 }, async t => {
+    const f = fixture(t);
+    let pulls = 0;
+    let sourceController;
+    const stream = new ReadableStream({
+      start(controller) { sourceController = controller; },
+      pull() { pulls++; }
+    }, { highWaterMark: 0 });
+    const wrapped = holdStudioResponse(new Response(stream), await acquireStudioUse({ dataDir: f.dataDir }));
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(pulls, 0, 'holdStudioResponse must not trigger reader.read() before a consumer reads');
+
+    const reader = wrapped.body.getReader();
+    const pending = reader.read();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(pulls, 1, 'consumer read triggers pull on demand');
+    sourceController.enqueue(new TextEncoder().encode('event'));
+    sourceController.close();
+    assert.equal(new TextDecoder().decode((await pending).value), 'event');
+    assert.equal((await reader.read()).done, true);
+    assert.equal(fs.readdirSync(f.dataDir).filter(n => n.startsWith('.studio-use.')).length, 0);
+
+    // Verify in a --expose-gc subprocess that an abandoned unconsumed 0-chunk open stream is not self-pinned.
+    const script = path.join(f.dataDir, 'gc-abandoned.mjs');
+    fs.writeFileSync(script, `
+      import { holdStudioResponse } from ${JSON.stringify(new URL('../lib/studio-updates.mjs', import.meta.url).href)};
+      let released = false, cancelled = false, pulls = 0;
+      (() => {
+        const open = new ReadableStream({
+          pull() { pulls++; },
+          cancel() { cancelled = true; }
+        }, { highWaterMark: 0 });
+        holdStudioResponse(new Response(open), () => { released = true; });
+      })();
+      for (let i = 0; i < 20 && !released; i++) {
+        globalThis.gc();
+        await new Promise(r => setTimeout(r, 25));
+      }
+      console.log(JSON.stringify({ released, cancelled, pulls }));
+    `);
+    const child = spawn(process.execPath, ['--expose-gc', script], {
+      stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true
+    });
+    let out = '', err = '';
+    child.stdout.on('data', d => { out += d; });
+    child.stderr.on('data', d => { err += d; });
+    const [code] = await once(child, 'exit');
+    assert.equal(code, 0, err);
+    const gcResult = JSON.parse(out.trim());
+    assert.equal(gcResult.pulls, 0);
+    assert.equal(gcResult.released, true);
+    assert.equal(gcResult.cancelled, true);
+  });
+
+  it('copies cached archive atomically and ignores stage cleanup EPERM in finally', async t => {
+    const f = fixture(t);
+    let release;
+    f.onDownload = async () => { release = await acquireStudioUse({ dataDir: f.dataDir }); };
+    const origRm = fs.promises.rm;
+    let stageRmFailed = false;
+    t.mock.method(fs.promises, 'rm', async (target, options) => {
+      if (String(target).includes('magpie-studio-update-')) {
+        stageRmFailed = true;
+        // Still clean up in t.after so /tmp does not accumulate dirs.
+        t.after(() => origRm.call(fs.promises, target, { recursive: true, force: true }).catch(() => {}));
+        throw Object.assign(new Error('busy directory'), { code: 'EPERM' });
+      }
+      return origRm.call(fs.promises, target, options);
+    });
+    try {
+      const outcome = await f.run();
+      assert.equal(outcome.state, 'busy');
+      assert.equal(stageRmFailed, true);
+      assert.equal(fs.existsSync(path.join(f.dataDir, archive.name)), true);
+      assert.equal(fs.readdirSync(f.dataDir).some(n => n.endsWith('.tmp')), false);
+    } finally { release?.(); }
+  });
+
+  it('redacts proxy credentials on curl timeout/failure and rejects ASCII control chars in token', async t => {
+    const priorToken = process.env.AI_STUDIO_GITHUB_TOKEN;
+    try {
+      // POSIX process.env strips at NUL, so test representable control chars on env token and NUL on proxy option.
+      for (const badToken of ['tok\x01en', 'tok\x1ben', 'tok\x7fen', 'tok\ten', 'tok\r\nen']) {
+        process.env.AI_STUDIO_GITHUB_TOKEN = badToken;
+        await assert.rejects(
+          resolveStudioRelease({ fetchFn() { assert.fail('must reject before network'); } }),
+          /Invalid AI_STUDIO_GITHUB_TOKEN/
+        );
+      }
+      delete process.env.AI_STUDIO_GITHUB_TOKEN;
+      await assert.rejects(
+        resolveStudioRelease({ proxy: 'http://127.0.0.1:8080\x00', fetchFn() { assert.fail('must reject before network'); } }),
+        /Invalid proxy URL/
+      );
+
+      const secretProxy = 'http://alice:TOP_SECRET_PROXY_PASS@127.0.0.1:8080';
+      let capturedArgs = null, capturedStdin = '';
+      t.mock.method(childProcess, 'execFile', (_cmd, args, _opts, cb) => {
+        capturedArgs = [...args];
+        const err = Object.assign(
+          new Error(`Command failed: curl --proxy ${secretProxy} https://api.github.com/repos/Mag1cFall/AIStudio2API/releases/latest`),
+          { killed: true, signal: 'SIGTERM', code: null }
+        );
+        queueMicrotask(() => cb(err, '', ''));
+        return {
+          stdin: {
+            on() {},
+            end(data) { capturedStdin = String(data || ''); }
+          }
+        };
+      });
+
+      await assert.rejects(
+        resolveStudioRelease({ proxy: secretProxy }),
+        err => {
+          assert.match(err.message, /curl timed out \(SIGTERM\)/);
+          assert.doesNotMatch(err.message, /TOP_SECRET_PROXY_PASS/);
+          assert.doesNotMatch(err.message, /Command failed/);
+          return true;
+        }
+      );
+      assert.equal(capturedArgs.includes('--proxy'), false, 'proxy must travel over curl --config stdin, not argv');
+      assert.equal(capturedArgs.some(arg => arg.includes('TOP_SECRET_PROXY_PASS')), false);
+      assert.match(capturedStdin, /proxy = "http:\/\/alice:TOP_SECRET_PROXY_PASS@127\.0\.0\.1:8080"/);
+
+      // Generic curl error with no code/signal must still never leak raw execFile err.message.
+      t.mock.method(childProcess, 'execFile', (_cmd, _args, _opts, cb) => {
+        queueMicrotask(() => cb(new Error(`raw execFile error with ${secretProxy}`), '', ''));
+        return { stdin: { on() {}, end() {} } };
+      });
+      await assert.rejects(
+        resolveStudioRelease({ proxy: secretProxy }),
+        err => {
+          assert.match(err.message, /\(curl failed\)/);
+          assert.doesNotMatch(err.message, /TOP_SECRET_PROXY_PASS|raw execFile/);
+          return true;
+        }
+      );
+    } finally {
+      if (priorToken === undefined) delete process.env.AI_STUDIO_GITHUB_TOKEN;
+      else process.env.AI_STUDIO_GITHUB_TOKEN = priorToken;
+    }
   });
 });

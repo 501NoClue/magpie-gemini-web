@@ -1834,4 +1834,212 @@ describe('24. Cooled proxy pool is lifted once for model tests and chat (#88)', 
     assert.equal(state.chats, 1);
     assert.equal(state.resets, 0);
   });
+
+  it('appends a version mismatch hint on non-proxy 502s when a managed local backend runs an older version (#98)', async () => {
+    writeLocal();
+    const origListeners = server.listeners('request');
+    server.removeAllListeners('request');
+    server.on('request', (req, res) => {
+      if (req.method === 'GET' && req.url === '/') {
+        json(res, 200, { status: 'ok', version: '4.31.0-magpie.2', models: [] });
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+        json(res, 502, { error: { message: 'upstream error: inner[31] set' } });
+        return;
+      }
+      json(res, 404, { error: { message: 'not found' } });
+    });
+    try {
+      const res = await chat();
+      assert.equal(res.status, 502);
+      assert.match(res.body.error.message, /inner\[31\] set/);
+      assert.match(res.body.error.message, /v4\.31\.0-magpie\.2/);
+    } finally {
+      server.removeAllListeners('request');
+      for (const fn of origListeners) server.on('request', fn);
+    }
+  });
 });
+
+describe('25. Wave 2B forwarding, aspectRatio, single-flight models & MIME regressions', () => {
+  let server;
+  let baseURL;
+  let handler;
+
+  before(async () => {
+    server = http.createServer((req, res) => handler(req, res));
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    baseURL = `http://127.0.0.1:${server.address().port}/v1`;
+  });
+
+  after(() => new Promise(resolve => server.close(resolve)));
+
+  it('handles case-insensitive Content-Type for SSE and JSON citation stripping', async () => {
+    const getAuth = async () => ({ type: 'api', key: 'mime_key', metadata: { baseURL } });
+    handler = (req, res) => {
+      res.writeHead(200, { 'Content-Type': 'Application/JSON; charset=utf-8' });
+      res.end(JSON.stringify({ choices: [{ index: 0, message: { role: 'assistant', content: 'clean[cite: 1]' } }] }));
+    };
+    const jsonRes = await forward(`${baseURL}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'gemini-4-argon', messages: [{ role: 'user', content: 'hi' }] })
+    }, getAuth, settings({ baseURL }));
+    assert.equal((await jsonRes.json()).choices[0].message.content, 'clean');
+
+    handler = (req, res) => {
+      res.writeHead(200, { 'Content-Type': 'Text/Event-Stream; charset=utf-8' });
+      res.end(
+        'data: {"id":"1","choices":[{"index":0,"delta":{"reasoning_content":"r[cite: 1]"}}]}\n\n' +
+        'data: {"id":"1","choices":[{"index":0,"delta":{"content":"ans[cite: 2]"}}]}\n\n' +
+        'data: {"id":"1","choices":[{"index":0,"delta":{"reasoning_content":"late"}}]}\n\n' +
+        'data: [DONE]\n\n'
+      );
+    };
+    const sseRes = await forward(`${baseURL}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'gemini-4-argon', stream: true, messages: [{ role: 'user', content: 'hi' }] })
+    }, getAuth, settings({ baseURL }));
+    const sseText = await sseRes.text();
+    assert.match(sseText, /"reasoning_content":"r"/);
+    assert.match(sseText, /"content":"ans"/);
+    assert.equal(sseText.includes('late'), false);
+    assert.equal(sseText.includes('[cite:'), false);
+  });
+
+  it('guards aspectRatio against empty aspects, zero ratios, and avoids re-stringifying unchanged generateContent bodies', async () => {
+    const received = [];
+    handler = async (req, res) => {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      received.push(body);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+    };
+    const getAuth = async () => ({ type: 'api', key: 'img_key', metadata: { baseURL } });
+    const rawNoAspect = '{  "contents": [{"role":"user","parts":[{"text":"draw a cat"}]}]  }';
+    const res1 = await forward(`${baseURL}/models/gemini-img:generateContent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: rawNoAspect
+    }, getAuth, { ...settings({ baseURL }), nativeThinking: true, imageModel: async () => ['1:1', '16:9'] });
+    assert.equal(res1.status, 200);
+    assert.equal(received[0], rawNoAspect, 'unchanged generateContent body must stay byte-for-byte identical');
+
+    const zeroAspect = JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'draw\n\nAspect ratio: 0:1.' }] }] });
+    const res2 = await forward(`${baseURL}/models/gemini-img:generateContent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: zeroAspect
+    }, getAuth, { ...settings({ baseURL }), nativeThinking: true, imageModel: async () => ['1:1'] });
+    assert.equal(res2.status, 200);
+    assert.equal(received[1], zeroAspect, '0:1 ratio must not crash or corrupt generationConfig');
+
+    const emptyAspects = JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'draw\n\nAspect ratio: 16:9.' }] }] });
+    const res3 = await forward(`${baseURL}/models/gemini-img:generateContent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: emptyAspects
+    }, getAuth, { ...settings({ baseURL }), nativeThinking: true, imageModel: async () => [] });
+    assert.equal(res3.status, 200);
+    assert.equal(received[2], emptyAspects, 'empty aspects array must not throw Reduce TypeError');
+  });
+
+  it('points AI Studio allowTools/allowImages hints at nested studio.* options', async () => {
+    const getAuth = async () => ({ type: 'api', key: 'studio_hint_key', metadata: { baseURL } });
+    const noTools = await forward(`${baseURL}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }], tools: [{ type: 'function', function: { name: 'f' } }] })
+    }, getAuth, { ...settings({ baseURL, allowTools: false }), nativeThinking: true });
+    assert.equal(noTools.status, 400);
+    assert.match((await noTools.json()).error.message, /\{"studio":\{"allowTools":true\}\}/);
+
+    const noImages = await forward(`${baseURL}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,a' } }] }] })
+    }, getAuth, { ...settings({ baseURL, allowImages: false }), nativeThinking: true });
+    assert.equal(noImages.status, 400);
+    assert.match((await noImages.json()).error.message, /\{"studio":\{"allowImages":true\}\}/);
+  });
+
+  it('deduplicates concurrent /v1/models refreshes in thinkingTwin and honors caller abort without poisoning siblings', async () => {
+    let modelsCalls = 0;
+    let releaseModels;
+    const modelsGate = new Promise(resolve => { releaseModels = resolve; });
+    const chatModels = [];
+    handler = async (req, res) => {
+      if (req.url === '/v1/models') {
+        modelsCalls++;
+        await modelsGate;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ object: 'list', data: [{ id: 'gemini-4-argon' }, { id: 'gemini-4-argon-thinking' }] }));
+        return;
+      }
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      chatModels.push(JSON.parse(raw).model);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+    };
+
+    const getAuth = async () => ({ type: 'api', key: 'sf_models_key', metadata: { baseURL } });
+    const opts = settings({ baseURL, modelTimeoutMs: 5000 });
+    const acA = new AbortController();
+    const reqA = forward(`${baseURL}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'gemini-4-argon', reasoning_effort: 'high', messages: [{ role: 'user', content: 'a' }] }),
+      signal: acA.signal
+    }, getAuth, opts);
+    const reqB = forward(`${baseURL}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'gemini-4-argon', reasoning_effort: 'high', messages: [{ role: 'user', content: 'b' }] })
+    }, getAuth, opts);
+
+    await new Promise(resolve => setTimeout(resolve, 20));
+    acA.abort(new DOMException('caller aborted', 'AbortError'));
+    await assert.rejects(reqA, err => err.name === 'AbortError');
+
+    releaseModels();
+    const resB = await reqB;
+    assert.equal(resB.status, 200);
+    assert.equal(modelsCalls, 1, 'concurrent thinkingTwin refreshes must share one /v1/models call');
+    assert.deepEqual(chatModels, ['gemini-4-argon-thinking']);
+  });
+
+  it('short-circuits pre-aborted thinkingTwin without fetching /v1/models or triggering unhandledRejection', async () => {
+    let modelsCalls = 0;
+    const unhandled = [];
+    const onUnhandled = reason => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    handler = (req, res) => {
+      if (req.url === '/v1/models') modelsCalls++;
+      res.writeHead(500);
+      res.end('fail');
+    };
+    try {
+      const ac = new AbortController();
+      ac.abort(new DOMException('already aborted', 'AbortError'));
+      await assert.rejects(
+        forward(`${baseURL}/chat/completions`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'gemini-4-argon', reasoning_effort: 'high', messages: [{ role: 'user', content: 'hi' }] }),
+          signal: ac.signal
+        }, async () => ({ type: 'api', key: 'pre_aborted_key', metadata: { baseURL } }), settings({ baseURL })),
+        err => err.name === 'AbortError'
+      );
+      await new Promise(resolve => setTimeout(resolve, 25));
+      assert.equal(modelsCalls, 0, 'pre-aborted request must not trigger /v1/models fetch');
+      assert.deepEqual(unhandled, [], 'must not emit unhandledRejection');
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+});
+
