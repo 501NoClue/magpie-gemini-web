@@ -927,15 +927,25 @@ describe('Automatic & Manual Cleanup of Downloaded Assets', () => {
 
       // Restore during the grace window measured from worker spawn, not from a
       // later identity lookup that can take longer than confirmDelayMs on Windows.
+      const spawnedAt = Date.now();
       await sleep(100);
+      assert.ok(
+        Date.now() - spawnedAt < 350,
+        'watcher start lookup must not block the parent event loop past confirmDelayMs'
+      );
       fs.writeFileSync(pluginsPath, JSON.stringify({ plugins: [{ spec: 'magpie-gemini-web' }] }));
 
       // Wait for immediate worker to finish grace window + exit without deleting assets
       await immExited;
       assert.equal(hasBackendAssets(webDir), true, 'immediate mode must abort wipe when plugin reappears during grace window');
 
-      // Wait for recheckTimer to reset cleaned and re-arm watcher
-      await sleep(150);
+      // Recheck is confirmDelayMs + 50ms after triggerIfRemoved. Wait until that
+      // timer can fire instead of assuming a fixed 150ms is enough on slow hosts.
+      const rearmDeadline = Date.now() + 5000;
+      while (Date.now() < rearmDeadline) {
+        if (Number.isInteger(handle.pid) && handle.pid > 0) break;
+        await sleep(50);
+      }
       assert.ok(Number.isInteger(handle.pid) && handle.pid > 0, 'watcher should re-arm after transient removal');
     } finally {
       handle.close();

@@ -25,6 +25,7 @@ import {
   replacedExecutable,
   launchedFrom,
   processStarted,
+  processStartedAsync,
   verifyProcessIdentity,
   findProcessPids,
   findListenerPids,
@@ -551,6 +552,51 @@ describe('lib/shared/proc-inspect.mjs', () => {
           mock.mock.restore();
         }
       }
+    }
+  });
+
+  it('processStartedAsync queries Windows start time without blocking the event loop', async () => {
+    assert.equal(await processStartedAsync(9999999, 'win32'), null);
+
+    let unrefCalled = false;
+    const winCalls = [];
+    const winRun = (cmd, args, opts, cb) => {
+      winCalls.push([cmd, args, opts]);
+      queueMicrotask(() => cb(null, '2026-12-25T00:00:00.0000000Z\r\n'));
+      return {
+        unref() { unrefCalled = true; },
+        on() {}
+      };
+    };
+    assert.equal(await processStartedAsync(process.pid, 'win32', winRun), '2026-12-25T00:00:00.0000000Z');
+    assert.equal(winCalls.length, 1);
+    assert.equal(winCalls[0][0], 'powershell');
+    assert.match(winCalls[0][1].at(-1), /if \(-not \$p -or -not \$p\.CreationDate\) \{ return \}/);
+    assert.equal(winCalls[0][2].env.TARGET_PID, String(process.pid));
+    assert.equal(winCalls[0][2].timeout, 20000);
+    assert.deepEqual(winCalls[0][2].stdio, ['ignore', 'pipe', 'pipe']);
+    assert.equal(unrefCalled, true, 'async Windows lookup must unref the PowerShell child');
+
+    let timerFired = false;
+    const delayedRun = (_cmd, _args, _opts, cb) => {
+      setTimeout(() => cb(null, 'started-later\n'), 180);
+      return { unref() {}, on() {} };
+    };
+    const timer = setTimeout(() => { timerFired = true; }, 40);
+    const pending = processStartedAsync(process.pid, 'win32', delayedRun);
+    await sleep(80);
+    assert.equal(timerFired, true, 'async Windows start lookup must not block timers');
+    assert.equal(await pending, 'started-later');
+    clearTimeout(timer);
+
+    const errRun = (_cmd, _args, _opts, cb) => {
+      queueMicrotask(() => cb(new Error('powershell failed')));
+      return { unref() {}, on() {} };
+    };
+    assert.equal(await processStartedAsync(process.pid, 'win32', errRun), null);
+
+    if (process.platform === 'win32') {
+      assert.equal(await processStartedAsync(process.pid), processStarted(process.pid));
     }
   });
 
