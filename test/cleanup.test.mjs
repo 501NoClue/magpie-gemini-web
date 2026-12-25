@@ -740,24 +740,32 @@ describe('Automatic & Manual Cleanup of Downloaded Assets', () => {
       assert.equal(resReuse.pid, resA.pid);
 
       // Case B: Legacy plain-integer PID file pointing at an unrelated live process
-      fs.writeFileSync(pidFile, `${unrelated.pid}\n`, { mode: 0o600 });
-      let spawnsB = 0;
-      const resB = ensureDetachedWatcher({
-        magpieDir,
-        studioDir,
-        webDir,
-        pidFile,
-        pollMs: 100,
-        spawnFn: (...args) => {
-          spawnsB++;
-          return spawnWatcher(...args);
-        }
-      });
-      assert.equal(spawnsB, 1, 'legacy plain-integer PID of unrelated process must NOT be treated as live watcher');
-      assert.equal(resB.reused, false);
-      assert.notEqual(resB.pid, unrelated.pid);
+      // Use a dedicated pidFile so Case A's live worker lock does not legitimately satisfy Case B.
+      const pidFileB = path.join(tmpRoot, 'watcher-pid-reuse-legacy.pid');
+      try {
+        fs.writeFileSync(pidFileB, `${unrelated.pid}\n`, { mode: 0o600 });
+        let spawnsB = 0;
+        const resB = ensureDetachedWatcher({
+          magpieDir,
+          studioDir,
+          webDir,
+          pidFile: pidFileB,
+          pollMs: 100,
+          spawnFn: (...args) => {
+            spawnsB++;
+            return spawnWatcher(...args);
+          }
+        });
+        assert.equal(spawnsB, 1, 'legacy plain-integer PID of unrelated process must NOT be treated as live watcher');
+        assert.equal(resB.reused, false);
+        assert.notEqual(resB.pid, unrelated.pid);
+      } finally {
+        fs.rmSync(pidFileB, { force: true });
+        fs.rmSync(`${pidFileB}.worker`, { force: true });
+      }
     } finally {
       fs.rmSync(pidFile, { force: true });
+      fs.rmSync(`${pidFile}.worker`, { force: true });
       try { unrelated.kill('SIGKILL'); } catch {}
       await exited;
     }

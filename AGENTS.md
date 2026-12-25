@@ -23,7 +23,7 @@ Keep this file compact and link-checked: every path reference is validated by `s
 | Studio lifecycle, native install & web plugin | `lib/studio-native.mjs`, `lib/studio.mjs`, `lib/studio/`, `lib/studio-upstream.mjs` | `test/studio-native.test.mjs`, `test/studio.test.mjs`, `test/studio-official.test.mjs`, `test/studio-pins.test.mjs` |
 | Studio connect UI & Bun runtime | `lib/studio-connect.mjs`, `lib/studio-connect-legacy.mjs`, `lib/studio-page.mjs`, `lib/studio/connect-http.mjs`, `lib/studio/connect-proxy.mjs`, `lib/usage.mjs` | `test/studio-connect.test.mjs`, `test/studio-connect-legacy.test.mjs` (Node & `bun test`), `test/studio-page.test.mjs`, `test/usage.test.mjs` |
 | Plugin UI language | `lib/i18n.mjs` | `test/i18n.test.mjs` |
-| Standalone cleanup & uninstall watcher | `lib/cleanup.mjs`, `lib/cleanup-detached.cjs` | `test/cleanup.test.mjs` |
+| Standalone cleanup & uninstall watcher | `lib/cleanup.mjs`, `lib/cleanup-detached.cjs` | `test/cleanup.test.mjs`, `test/cleanup-detached.test.mjs` |
 | Release & npm propagation | `scripts/verify-published-package.mjs`, `scripts/release-plugin.mjs` | `test/release-plugin.test.mjs`, `.github/workflows/verify-package.yml` |
 | Diff interrogation & CI | `scripts/interrogate-diff.mjs` | `test/interrogate-diff.test.mjs`, `.github/workflows/test.yml`, `.github/workflows/studio-upstream-watch.yml` |
 
