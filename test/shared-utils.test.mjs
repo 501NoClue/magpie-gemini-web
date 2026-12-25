@@ -397,13 +397,17 @@ describe('lib/shared/fs-utils.mjs', () => {
       }
       return origOpen(file, flags, mode);
     });
+    // Warm the current-process start fingerprint first. On Windows that lookup
+    // shells out to PowerShell and can exceed a tight wall-clock budget even
+    // when the ENOENT retry itself never sleeps pollMs.
+    processStarted(process.pid);
     const startedAt = Date.now();
     try {
       assert.equal(await withSetupLock(lockPath, async () => 'fast', { pollMs: 500, timeoutMs: 1000 }), 'fast');
     } finally {
       enoentMock.mock.restore();
     }
-    assert.ok(Date.now() - startedAt < 250, 'ENOENT after EEXIST must retry immediately without sleeping pollMs');
+    assert.ok(Date.now() - startedAt < 500, 'ENOENT after EEXIST must retry immediately without sleeping pollMs');
 
     // 9. Heartbeat refreshes mtime & owner-verified release does not unlink replaced lock
     let mtimeBefore = 0;

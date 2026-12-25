@@ -925,6 +925,8 @@ describe('Automatic & Manual Cleanup of Downloaded Assets', () => {
       spawned[1].ref();
       const immExited = once(spawned[1], 'exit', { signal: AbortSignal.timeout(10000) });
 
+      // Restore during the grace window measured from worker spawn, not from a
+      // later identity lookup that can take longer than confirmDelayMs on Windows.
       await sleep(100);
       fs.writeFileSync(pluginsPath, JSON.stringify({ plugins: [{ spec: 'magpie-gemini-web' }] }));
 

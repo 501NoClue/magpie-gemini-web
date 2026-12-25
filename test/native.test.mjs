@@ -26,6 +26,50 @@ function makeTempDir() {
   return dir;
 }
 
+async function waitForChildExit(child, exited, timeoutMs = 8000) {
+  let timer;
+  try {
+    await Promise.race([
+      exited,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`child ${child?.pid ?? 'unknown'} did not exit within ${timeoutMs}ms`));
+        }, timeoutMs);
+      })
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function stopAndReap(child, exited) {
+  if (!child) return;
+  try {
+    if (child.pid && processAlive(child.pid)) child.kill('SIGKILL');
+  } catch {}
+  try {
+    await waitForChildExit(child, exited, 8000);
+  } catch {}
+  const deadline = Date.now() + 3000;
+  while (child.pid && processAlive(child.pid) && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+}
+
+async function removeDirWithRetry(dir) {
+  let lastErr;
+  for (let attempt = 1; attempt <= 25; attempt++) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch (err) {
+      lastErr = err;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
+  throw lastErr;
+}
+
 describe('22. Setup helper hash mismatch/download failure no executable installed', () => {
   it('aborts on download failure and leaves no executable', async () => {
     const dataDir = makeTempDir();
@@ -463,7 +507,6 @@ describe('Wave 2B native lifecycle regressions', () => {
 
   it('auto-upgrades a verified running stale managed daemon when pinned binary hash changed (#98/#83/#136)', async t => {
     const dataDir = makeTempDir();
-    t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
     const bin = binaryPath(dataDir);
     fs.mkdirSync(path.dirname(bin), { recursive: true });
     // Copy node binary as the stale running daemon so verifyProcessIdentity succeeds.
@@ -476,7 +519,6 @@ describe('Wave 2B native lifecycle regressions', () => {
     const key = `${process.platform}-${process.arch}`;
     const prevPin = PINNED_BINARIES[key];
     PINNED_BINARIES[key] = { ...prevPin, sha256: nextHash };
-    t.after(() => { PINNED_BINARIES[key] = prevPin; });
 
     const nodeLib = path.join(path.dirname(fs.realpathSync(process.execPath)), '..', 'lib');
     const staleChild = spawn(bin, ['-e', 'process.send("ready"); setInterval(() => {}, 1000)'], {
@@ -485,8 +527,9 @@ describe('Wave 2B native lifecycle regressions', () => {
     });
     const staleExited = new Promise(resolve => staleChild.on('exit', resolve));
     t.after(async () => {
-      try { staleChild.kill('SIGKILL'); } catch {}
-      await staleExited;
+      await stopAndReap(staleChild, staleExited);
+      PINNED_BINARIES[key] = prevPin;
+      await removeDirWithRetry(dataDir);
     });
     await new Promise((resolve, reject) => {
       staleChild.once('message', resolve);
@@ -517,7 +560,7 @@ describe('Wave 2B native lifecycle regressions', () => {
       }
     });
 
-    await staleExited;
+    await waitForChildExit(staleChild, staleExited);
     assert.equal(aliveDuringDownload, true, 'live daemon must remain running while replacement is downloading');
     assert.equal(processAlive(staleChild.pid), false, 'stale managed daemon must be stopped');
     assert.equal(upgradedSpawned, true, 'upgraded backend must be launched');
@@ -527,7 +570,6 @@ describe('Wave 2B native lifecycle regressions', () => {
 
   it('keeps the live stale managed daemon running when upgrade download fails (offline / GitHub blocked)', async t => {
     const dataDir = makeTempDir();
-    t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
     const bin = binaryPath(dataDir);
     fs.mkdirSync(path.dirname(bin), { recursive: true });
     fs.copyFileSync(process.execPath, bin, fs.constants.COPYFILE_FICLONE);
@@ -538,7 +580,6 @@ describe('Wave 2B native lifecycle regressions', () => {
     const key = `${process.platform}-${process.arch}`;
     const prevPin = PINNED_BINARIES[key];
     PINNED_BINARIES[key] = { ...prevPin, sha256: nextHash };
-    t.after(() => { PINNED_BINARIES[key] = prevPin; });
 
     const nodeLib = path.join(path.dirname(fs.realpathSync(process.execPath)), '..', 'lib');
     const staleChild = spawn(bin, ['-e', 'process.send("ready"); setInterval(() => {}, 1000)'], {
@@ -547,8 +588,9 @@ describe('Wave 2B native lifecycle regressions', () => {
     });
     const staleExited = new Promise(resolve => staleChild.on('exit', resolve));
     t.after(async () => {
-      try { staleChild.kill('SIGKILL'); } catch {}
-      await staleExited;
+      await stopAndReap(staleChild, staleExited);
+      PINNED_BINARIES[key] = prevPin;
+      await removeDirWithRetry(dataDir);
     });
     await new Promise((resolve, reject) => {
       staleChild.once('message', resolve);
@@ -585,7 +627,6 @@ describe('Wave 2B native lifecycle regressions', () => {
 
   it('repairs and upgrades cleanly without EADDRINUSE when binPath was unlinked while a verified managed daemon is still serving', { skip: process.platform === 'win32' && 'Windows locks running executables against unlink' }, async t => {
     const dataDir = makeTempDir();
-    t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
     const bin = binaryPath(dataDir);
     fs.mkdirSync(path.dirname(bin), { recursive: true });
     fs.copyFileSync(process.execPath, bin, fs.constants.COPYFILE_FICLONE);
@@ -597,7 +638,6 @@ describe('Wave 2B native lifecycle regressions', () => {
     const key = `${process.platform}-${process.arch}`;
     const prevPin = PINNED_BINARIES[key];
     PINNED_BINARIES[key] = { ...prevPin, sha256: nextHash };
-    t.after(() => { PINNED_BINARIES[key] = prevPin; });
 
     const nodeLib = path.join(path.dirname(fs.realpathSync(process.execPath)), '..', 'lib');
     const staleChild = spawn(bin, ['-e', 'process.send("ready"); setInterval(() => {}, 1000)'], {
@@ -606,8 +646,9 @@ describe('Wave 2B native lifecycle regressions', () => {
     });
     const staleExited = new Promise(resolve => staleChild.on('exit', resolve));
     t.after(async () => {
-      try { staleChild.kill('SIGKILL'); } catch {}
-      await staleExited;
+      await stopAndReap(staleChild, staleExited);
+      PINNED_BINARIES[key] = prevPin;
+      await removeDirWithRetry(dataDir);
     });
     await new Promise((resolve, reject) => {
       staleChild.once('message', resolve);
@@ -643,7 +684,7 @@ describe('Wave 2B native lifecycle regressions', () => {
       }
     });
 
-    await staleExited;
+    await waitForChildExit(staleChild, staleExited);
     assert.equal(aliveDuringDownload, true, 'serving daemon must stay alive until download succeeds');
     assert.equal(aliveAtSpawn, false, 'stale daemon must be stopped before launching replacement (no EADDRINUSE)');
     assert.equal(upgradedSpawned, true);
