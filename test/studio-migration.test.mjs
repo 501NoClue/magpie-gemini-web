@@ -58,8 +58,12 @@ it('unsupported automatic-install targets get actionable guidance before any net
 });
 
 it('macOS discovery retains renamed/deleted images and launch argv without accepting a different path', () => {
-  const bin = path.resolve(os.tmpdir(), 'instance with spaces/aistudio2api');
-  const old = path.join(path.dirname(bin), '.aistudio2api.old');
+  // Keep POSIX fixture paths even when this suite runs on Windows: darwin
+  // discovery must not go through win32 path.resolve, which would inject a drive.
+  const bin = process.platform === 'win32'
+    ? '/tmp/instance with spaces/aistudio2api'
+    : path.resolve(os.tmpdir(), 'instance with spaces/aistudio2api');
+  const old = path.posix.join(path.posix.dirname(bin), '.aistudio2api.old');
   const run = (_cmd, args) => args.at(-1) === 'pid=,comm='
     ? '11 ' + bin + ' (deleted)\n12 ' + old + '\n13 /unrelated/aistudio2api\n14 aistudio2api\n'
     : '14 ' + bin + ' -open-ui=false\n15 /usr/bin/node -e referencing-' + bin + '\n';
