@@ -625,6 +625,257 @@ describe('Wave 2B native lifecycle regressions', () => {
     }
   });
 
+  it('restores or retries a verified staged binary when post-stop swap fails', async t => {
+    const dataDir = makeTempDir();
+    const bin = binaryPath(dataDir);
+    fs.mkdirSync(path.dirname(bin), { recursive: true });
+    fs.copyFileSync(process.execPath, bin, fs.constants.COPYFILE_FICLONE);
+    const previousBinary = fs.readFileSync(bin);
+    fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({ host: '127.0.0.1', port: 18095, strict_model: true }));
+    fs.writeFileSync(path.join(dataDir, 'secrets.json'), JSON.stringify({ apiKey: 'gw_swap', adminToken: 'adm_swap' }));
+
+    const nextBinary = Buffer.from('staged-retry-pinned-binary-fixture');
+    const nextHash = crypto.createHash('sha256').update(nextBinary).digest('hex');
+    const key = `${process.platform}-${process.arch}`;
+    const prevPin = PINNED_BINARIES[key];
+    PINNED_BINARIES[key] = { ...prevPin, sha256: nextHash };
+
+    const nodeLib = path.join(path.dirname(fs.realpathSync(process.execPath)), '..', 'lib');
+    const staleChild = spawn(bin, ['-e', 'process.send("ready"); setInterval(() => {}, 1000)'], {
+      env: { ...process.env, DYLD_LIBRARY_PATH: nodeLib, LD_LIBRARY_PATH: nodeLib },
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc']
+    });
+    const staleExited = new Promise(resolve => staleChild.on('exit', resolve));
+    const origRename = fs.renameSync.bind(fs);
+    let renameMock = null;
+    t.after(async () => {
+      renameMock?.mock.restore();
+      await stopAndReap(staleChild, staleExited);
+      PINNED_BINARIES[key] = prevPin;
+      await removeDirWithRetry(dataDir);
+    });
+    await new Promise((resolve, reject) => {
+      staleChild.once('message', resolve);
+      staleChild.once('error', reject);
+    });
+    fs.writeFileSync(path.join(dataDir, 'backend.pid'), `${staleChild.pid}\n`, { mode: 0o600 });
+
+    const backupPrefix = `${path.basename(bin)}.old.`;
+    const failBudget = process.platform === 'win32' ? 25 : 3;
+    let swapFailures = 0;
+    let restoreFailures = 0;
+    renameMock = t.mock.method(fs, 'renameSync', (src, dest) => {
+      const from = String(src);
+      const to = String(dest);
+      const stagedInstall = to === bin && path.basename(from).includes('gemini-web2api-go.tmp.');
+      const restoreBackup = to === bin && path.basename(from).startsWith(backupPrefix);
+      if (stagedInstall && swapFailures < failBudget) {
+        swapFailures += 1;
+        const err = new Error('EPERM: simulated post-stop swap failure');
+        err.code = 'EPERM';
+        throw err;
+      }
+      if (restoreBackup && restoreFailures < 1) {
+        restoreFailures += 1;
+        const err = new Error('EPERM: simulated backup restore failure');
+        err.code = 'EPERM';
+        throw err;
+      }
+      return origRename(src, dest);
+    });
+
+    let downloads = 0;
+    let upgradedSpawned = false;
+    const pinUrl = pinnedBinary(process.platform, process.arch).url;
+    const origLog = console.log;
+    const origErr = console.error;
+    console.log = () => {};
+    console.error = () => {};
+    let setup;
+    try {
+      setup = await ensureBackend({
+        dataDir,
+        fetchFn: async url => {
+          if (url === pinUrl) {
+            downloads += 1;
+            if (downloads > 1) return new Response('Service Unavailable', { status: 503 });
+            return new Response(nextBinary, { status: 200 });
+          }
+          if (processAlive(staleChild.pid)) return Response.json({ data: [] });
+          if (upgradedSpawned) return Response.json({ data: [] });
+          throw new Error('ECONNREFUSED');
+        },
+        spawnFn: () => {
+          upgradedSpawned = true;
+          const child = new EventEmitter();
+          child.pid = 54323;
+          child.unref = () => {};
+          return child;
+        }
+      });
+    } finally {
+      console.log = origLog;
+      console.error = origErr;
+      renameMock.mock.restore();
+      renameMock = null;
+    }
+
+    await waitForChildExit(staleChild, staleExited);
+    const binDir = path.dirname(bin);
+    const leftovers = fs.readdirSync(binDir);
+    assert.equal(fs.existsSync(bin), true, 'binPath must never be left missing after a post-stop swap failure');
+    assert.equal(leftovers.some(name => name.startsWith(backupPrefix)), false, 'no orphan *.old.* backup may remain');
+    assert.equal(leftovers.some(name => name.includes('gemini-web2api-go.tmp.')), false, 'staged temp binary must be cleaned up after retry or restore');
+    assert.equal(downloads, 1, 'verified staged binary must be reused instead of downloading again');
+    assert.equal(processAlive(staleChild.pid), false, 'stale managed daemon must be stopped before swap');
+    assert.equal(upgradedSpawned, true, 'backend must be relaunched after swap recovery');
+    const installed = fs.readFileSync(bin);
+    assert.equal(
+      installed.equals(nextBinary) || installed.equals(previousBinary),
+      true,
+      'either the verified staged binary is installed or the previous binary is restored'
+    );
+    assert.equal(setup.apiKey, 'gw_swap');
+    assert.ok(swapFailures >= 1, 'the test must exercise a post-stop swap failure');
+    if (process.platform === 'win32') {
+      assert.ok(restoreFailures >= 1, 'Windows rollback must survive a failed backup restore');
+    }
+  });
+
+  it('Windows swap rollback keeps binPath present when backup restore fails once', async t => {
+    const dataDir = makeTempDir();
+    t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+    const oldBinary = Buffer.from('windows-old-backend-binary');
+    const newBinary = Buffer.from('windows-new-backend-binary');
+    const oldHash = crypto.createHash('sha256').update(oldBinary).digest('hex');
+    const newHash = crypto.createHash('sha256').update(newBinary).digest('hex');
+    const origLog = console.log;
+    console.log = () => {};
+    try {
+      await installBackend({
+        dataDir,
+        platform: 'win32',
+        arch: process.arch,
+        expectedHash: oldHash,
+        url: 'http://fixture.invalid/old-win',
+        fetchFn: async () => new Response(oldBinary, { status: 200 })
+      });
+    } finally {
+      console.log = origLog;
+    }
+
+    const bin = binaryPath(dataDir, 'win32');
+    const backupPrefix = `${path.basename(bin)}.old.`;
+    const origRename = fs.renameSync.bind(fs);
+    let restoreFailures = 0;
+    const renameMock = t.mock.method(fs, 'renameSync', (src, dest) => {
+      const from = String(src);
+      const to = String(dest);
+      if (to === bin && path.basename(from).includes('gemini-web2api-go.tmp.')) {
+        const err = new Error('EPERM: simulated Windows swap failure');
+        err.code = 'EPERM';
+        throw err;
+      }
+      if (to === bin && path.basename(from).startsWith(backupPrefix) && restoreFailures < 1) {
+        restoreFailures += 1;
+        const err = new Error('EPERM: simulated backup restore failure');
+        err.code = 'EPERM';
+        throw err;
+      }
+      return origRename(src, dest);
+    });
+
+    console.log = () => {};
+    try {
+      await assert.rejects(
+        () => installBackend({
+          dataDir,
+          platform: 'win32',
+          arch: process.arch,
+          expectedHash: newHash,
+          url: 'http://fixture.invalid/new-win',
+          fetchFn: async () => new Response(newBinary, { status: 200 })
+        }),
+        /EPERM: simulated Windows swap failure/
+      );
+    } finally {
+      console.log = origLog;
+      renameMock.mock.restore();
+    }
+
+    const leftovers = fs.readdirSync(path.dirname(bin));
+    assert.equal(restoreFailures, 1, 'rollback must retry restore after the first backup rename fails');
+    assert.equal(fs.existsSync(bin), true, 'binPath must be restored when Windows swap fails');
+    assert.deepEqual(fs.readFileSync(bin), oldBinary);
+    assert.equal(leftovers.some(name => name.startsWith(backupPrefix)), false, 'failed restore must not strand *.old.* backups');
+    assert.equal(leftovers.some(name => name.includes('gemini-web2api-go.tmp.')), false);
+  });
+
+  it('Windows swap installs the staged binary into a missing binPath without leaving *.old.* backups', async t => {
+    const dataDir = makeTempDir();
+    t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+    const oldBinary = Buffer.from('windows-old-backend-binary-missing-dest');
+    const newBinary = Buffer.from('windows-new-backend-binary-missing-dest');
+    const oldHash = crypto.createHash('sha256').update(oldBinary).digest('hex');
+    const newHash = crypto.createHash('sha256').update(newBinary).digest('hex');
+    const origLog = console.log;
+    console.log = () => {};
+    try {
+      await installBackend({
+        dataDir,
+        platform: 'win32',
+        arch: process.arch,
+        expectedHash: oldHash,
+        url: 'http://fixture.invalid/old-win-missing',
+        fetchFn: async () => new Response(oldBinary, { status: 200 })
+      });
+    } finally {
+      console.log = origLog;
+    }
+
+    const bin = binaryPath(dataDir, 'win32');
+    const backupPrefix = `${path.basename(bin)}.old.`;
+    const origRename = fs.renameSync.bind(fs);
+    let swapFailures = 0;
+    const renameMock = t.mock.method(fs, 'renameSync', (src, dest) => {
+      const from = String(src);
+      const to = String(dest);
+      if (to === bin && path.basename(from).startsWith(backupPrefix)) {
+        const err = new Error('EPERM: simulated permanent backup restore failure');
+        err.code = 'EPERM';
+        throw err;
+      }
+      if (to === bin && path.basename(from).includes('gemini-web2api-go.tmp.') && swapFailures < 1) {
+        swapFailures += 1;
+        const err = new Error('EPERM: simulated Windows swap failure');
+        err.code = 'EPERM';
+        throw err;
+      }
+      return origRename(src, dest);
+    });
+
+    console.log = () => {};
+    try {
+      await installBackend({
+        dataDir,
+        platform: 'win32',
+        arch: process.arch,
+        expectedHash: newHash,
+        url: 'http://fixture.invalid/new-win-missing',
+        fetchFn: async () => new Response(newBinary, { status: 200 })
+      });
+    } finally {
+      console.log = origLog;
+      renameMock.mock.restore();
+    }
+
+    const leftovers = fs.readdirSync(path.dirname(bin));
+    assert.equal(fs.existsSync(bin), true, 'staged binary must be installed when restore cannot recreate binPath');
+    assert.deepEqual(fs.readFileSync(bin), newBinary);
+    assert.equal(leftovers.some(name => name.startsWith(backupPrefix)), false, 'fallback install must not leave *.old.* backups');
+    assert.equal(leftovers.some(name => name.includes('gemini-web2api-go.tmp.')), false);
+  });
+
   it('repairs and upgrades cleanly without EADDRINUSE when binPath was unlinked while a verified managed daemon is still serving', { skip: process.platform === 'win32' && 'Windows locks running executables against unlink' }, async t => {
     const dataDir = makeTempDir();
     const bin = binaryPath(dataDir);
