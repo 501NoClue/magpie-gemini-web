@@ -189,6 +189,7 @@ function mapFileToSubsystemsAndTests(file, state) {
     state.tests.add('test/studio-lock-model.test.mjs');
     state.tests.add('test/studio-docker.test.mjs');
     state.tests.add('test/shared-utils.test.mjs');
+    state.tests.add('test/cleanup-detached.test.mjs');
   }
   if (file.startsWith('lib/shared/')) {
     state.subsystems.add('shared-utils');
@@ -197,6 +198,7 @@ function mapFileToSubsystemsAndTests(file, state) {
       state.tests.add('test/native.test.mjs');
       state.tests.add('test/backend.test.mjs');
       state.tests.add('test/cleanup.test.mjs');
+      state.tests.add('test/cleanup-detached.test.mjs');
       state.tests.add('test/studio-native.test.mjs');
       state.tests.add('test/studio-user-backend.test.mjs');
       state.tests.add('test/studio.test.mjs');
@@ -206,6 +208,7 @@ function mapFileToSubsystemsAndTests(file, state) {
       state.tests.add('test/zombie.test.mjs');
       state.tests.add('test/native.test.mjs');
       state.tests.add('test/cleanup.test.mjs');
+      state.tests.add('test/cleanup-detached.test.mjs');
       state.tests.add('test/studio-native.test.mjs');
       state.tests.add('test/studio-migration.test.mjs');
       state.tests.add('test/studio-lock-model.test.mjs');
@@ -220,6 +223,7 @@ function mapFileToSubsystemsAndTests(file, state) {
       state.tests.add('test/setup.test.mjs');
       state.tests.add('test/studio-native.test.mjs');
       state.tests.add('test/cleanup.test.mjs');
+      state.tests.add('test/cleanup-detached.test.mjs');
       state.tests.add('test/zombie.test.mjs');
     }
   }
@@ -368,6 +372,9 @@ function mapFileToSubsystemsAndTests(file, state) {
     state.subsystems.add('usage-cleanup');
     state.tests.add('test/usage.test.mjs');
     state.tests.add('test/cleanup.test.mjs');
+    if (file.startsWith('lib/cleanup')) {
+      state.tests.add('test/cleanup-detached.test.mjs');
+    }
     state.tests.add('test/backend.test.mjs');
   }
   if (file === 'scripts/check-guardrails.mjs' || file === 'AGENTS.md' || file === 'jsconfig.json' || file.startsWith('docs/')) {

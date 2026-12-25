@@ -247,6 +247,18 @@ describe('Diff interrogation and subsystem verification planner', () => {
         bun: false
       },
       {
+        file: 'lib/cleanup.mjs',
+        subsystems: ['usage-cleanup'],
+        tests: ['test/cleanup.test.mjs', 'test/cleanup-detached.test.mjs'],
+        bun: false
+      },
+      {
+        file: 'lib/cleanup-detached.cjs',
+        subsystems: ['usage-cleanup'],
+        tests: ['test/cleanup.test.mjs', 'test/cleanup-detached.test.mjs'],
+        bun: false
+      },
+      {
         file: 'test/shared-utils.test.mjs',
         subsystems: ['tests'],
         tests: ['test/shared-utils.test.mjs'],
