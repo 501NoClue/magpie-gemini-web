@@ -15,6 +15,7 @@ import {
   listModels,
   forward
 } from '../lib/backend.mjs';
+import { studioSettings } from '../lib/studio.mjs';
 import { emptyStaticSelects } from './helpers/host-login-contract.mjs';
 import { resetProxyRecoveryState } from '../lib/setup.mjs';
 
@@ -1021,6 +1022,94 @@ describe('11-21. Forwarding, security stripping, tool/image validation, and stre
     assert.equal(resEnabled.status, 200);
     assert.equal(fetched, true);
 
+    // Gemini Web has no video input: video_url is refused as an unsupported content type
+    fetched = false;
+    const webVideo = await forward(`${baseURL}/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messages: [{
+          role: 'user',
+          content: [
+            { type: 'text', text: 'what happens in this video?' },
+            { type: 'video_url', video_url: { url: 'data:video/mp4;base64,AAAAIGZ0eXA=' } }
+          ]
+        }]
+      })
+    }, getAuth, optsEnabled);
+    assert.equal(webVideo.status, 400);
+    assert.equal(fetched, false);
+    const webVideoErr = await webVideo.json();
+    assert.match(webVideoErr.error.message, /Unsupported content type; only text and image_url are supported/);
+    assert.doesNotMatch(webVideoErr.error.message, /video_url/);
+
+    // AI Studio accepts video_url by default, and a malformed video_url is refused
+    const studioOpts = studioSettings({ studio: { baseURL } });
+    fetched = false;
+    const resVideo = await forward(`${baseURL}/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messages: [{
+          role: 'user',
+          content: [
+            { type: 'text', text: 'what happens in this video?' },
+            { type: 'video_url', video_url: { url: 'data:video/mp4;base64,AAAAIGZ0eXA=' } }
+          ]
+        }]
+      })
+    }, getAuth, studioOpts);
+    assert.equal(resVideo.status, 200);
+    assert.equal(fetched, true);
+
+    fetched = false;
+    const resBadVideo = await forward(`${baseURL}/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messages: [{
+          role: 'user',
+          content: [{ type: 'video_url', video_url: { url: '   ' } }]
+        }]
+      })
+    }, getAuth, studioOpts);
+    assert.equal(resBadVideo.status, 400);
+    assert.equal(fetched, false);
+    assert.match((await resBadVideo.json()).error.message, /Video content must contain a video_url URL/);
+
+    // AI Studio video input can be turned off; the hint stays nested even without nativeThinking
+    fetched = false;
+    const studioOff = studioSettings({ studio: { baseURL, allowVideos: false } });
+    let resOff = await forward(`${baseURL}/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messages: [{
+          role: 'user',
+          content: [{ type: 'video_url', video_url: { url: 'data:video/mp4;base64,AAAAIGZ0eXA=' } }]
+        }]
+      })
+    }, getAuth, studioOff);
+    assert.equal(resOff.status, 400);
+    assert.equal(fetched, false);
+    let offErr = await resOff.json();
+    assert.match(offErr.error.message, /Video input is turned off.*magpie plugin options magpie-gemini-web '\{"studio":\{"allowVideos":true\}\}'/);
+
+    const bareOff = { ...settings({ baseURL }), allowVideos: false };
+    resOff = await forward(`${baseURL}/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messages: [{
+          role: 'user',
+          content: [{ type: 'video_url', video_url: { url: 'data:video/mp4;base64,AAAAIGZ0eXA=' } }]
+        }]
+      })
+    }, getAuth, bareOff);
+    assert.equal(resOff.status, 400);
+    offErr = await resOff.json();
+    assert.match(offErr.error.message, /\{"studio":\{"allowVideos":true\}\}/);
+
     // Media narrowness: reject unsupported types even when allowImages is true
     fetched = false;
     const resAudio = await forward(`${baseURL}/chat/completions`, {
@@ -1036,7 +1125,21 @@ describe('11-21. Forwarding, security stripping, tool/image validation, and stre
     assert.equal(resAudio.status, 400);
     assert.equal(fetched, false);
     const audioErr = await resAudio.json();
-    assert.match(audioErr.error.message, /Unsupported content type/);
+    assert.match(audioErr.error.message, /Unsupported content type; only text and image_url are supported/);
+
+    const audioBody = JSON.stringify({
+      messages: [{ role: 'user', content: [{ type: 'input_audio', input_audio: { data: 'abc' } }] }]
+    });
+    const resStudioAudio = await forward(`${baseURL}/chat/completions`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: audioBody
+    }, getAuth, studioOpts);
+    assert.equal(resStudioAudio.status, 400);
+    assert.match((await resStudioAudio.json()).error.message, /only text, image_url and video_url are supported/);
+    const resOffAudio = await forward(`${baseURL}/chat/completions`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: audioBody
+    }, getAuth, studioOff);
+    assert.equal(resOffAudio.status, 400);
+    assert.match((await resOffAudio.json()).error.message, /only text and image_url are supported/);
 
     // Reject malformed image_url (missing url or empty string)
     const resBadImage = await forward(`${baseURL}/chat/completions`, {
