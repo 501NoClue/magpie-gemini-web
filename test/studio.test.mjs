@@ -270,6 +270,9 @@ describe('AI Studio Plugin & Models Unit Tests', () => {
     assert.equal(studioSettings({ allowImages: false, studio: { allowImages: true } }).allowImages, true);
     assert.equal(settings().allowImages, true);
     assert.equal(settings({ allowImages: false }).allowImages, false);
+    assert.equal(studioSettings().allowVideos, true);
+    assert.equal(studioSettings({ studio: { allowVideos: false } }).allowVideos, false);
+    assert.throws(() => studioSettings({ studio: { allowVideos: 'no' } }), /studio\.allowVideos: must be a boolean/);
 
     assert.equal(studioSettings().allowInsecureBaseURL, false, 'Non-local HTTP is off by default');
     assert.equal(studioSettings({ allowInsecureBaseURL: true }).allowInsecureBaseURL, true);
@@ -370,6 +373,7 @@ describe('AI Studio Plugin & Models Unit Tests', () => {
         assert.deepEqual(model.variants, { minimal: {}, low: {}, medium: {}, high: {} });
         assert.deepEqual(model.capabilities.output, { text: true, image: false });
         assert.equal(model.capabilities.input.image, true, `${model.id} reads a chat's images by default (media_resolution)`);
+        assert.equal(model.capabilities.input.video, true, `${model.id} reads a chat's videos by default (media_resolution)`);
         assert.equal(model.capabilities.attachment, true);
         assert.equal(model.api.npm, '@ai-sdk/openai-compatible');
       }
@@ -383,7 +387,7 @@ describe('AI Studio Plugin & Models Unit Tests', () => {
         assert.equal(model.capabilities.reasoning, true);
         assert.equal(model.capabilities.temperature, false);
         assert.equal(model.capabilities.attachment, false);
-        assert.deepEqual(model.capabilities.input, { text: true, image: false });
+        assert.deepEqual(model.capabilities.input, { text: true, image: false, video: false });
         assert.deepEqual(model.capabilities.output, { text: true, image: false });
         assert.deepEqual(model.variants, {});
         assert.deepEqual(model.limit, { context: 131072, output: 65536 });
@@ -396,6 +400,7 @@ describe('AI Studio Plugin & Models Unit Tests', () => {
         assert.equal(model.api.url, serverURL);
         assert.deepEqual(model.capabilities.output, { text: true, image: true });
         assert.equal(model.capabilities.input.image, true);
+        assert.equal(model.capabilities.input.video, false);
         assert.equal(model.capabilities.attachment, true);
         assert.equal(model.capabilities.toolcall, false);
       }
@@ -415,9 +420,20 @@ describe('AI Studio Plugin & Models Unit Tests', () => {
         const noImages = await listStudioModels(c, studioSettings(off));
         for (const id of textIds) {
           assert.equal(noImages[id].capabilities.input.image, false, `${id} with ${JSON.stringify(off)}`);
-          assert.equal(noImages[id].capabilities.attachment, false);
+          assert.equal(noImages[id].capabilities.input.video, true, `${id} still takes video with ${JSON.stringify(off)}`);
+          assert.equal(noImages[id].capabilities.attachment, true);
         }
         for (const id of imageIds) assert.equal(noImages[id].capabilities.input.image, true);
+      }
+
+      // Video input turned off for AI Studio: text models take no videos but still take images
+      for (const off of [{ studio: { allowVideos: false } }, { allowImages: false, studio: { allowVideos: false } }]) {
+        const noVideos = await listStudioModels(c, studioSettings(off));
+        for (const id of textIds) {
+          assert.equal(noVideos[id].capabilities.input.video, false, `${id} with ${JSON.stringify(off)}`);
+          assert.equal(noVideos[id].capabilities.attachment, Boolean(noVideos[id].capabilities.input.image));
+        }
+        for (const id of imageIds) assert.equal(noVideos[id].capabilities.input.video, false);
       }
 
       // A model no account's subscription covers is listed without channels (or with none)
@@ -694,6 +710,46 @@ describe('AI Studio Plugin & Models Unit Tests', () => {
         assert.equal(res.status, 400);
         assert.match((await res.json()).error.message, /Image input is turned off/);
       }
+      assert.equal(serverRequests.length, sent, 'nothing refused reached the service');
+    } finally {
+      delete serverResponses['/v1/chat/completions'];
+    }
+  });
+
+  it('a chat\'s videos reach the service by default, and are refused once video input is off', async () => {
+    serverResponses['/v1/chat/completions'] = { status: 200, body: JSON.stringify({
+      id: 'c_video', object: 'chat.completion',
+      choices: [{ index: 0, message: { role: 'assistant', content: 'a magpie flying' }, finish_reason: 'stop' }]
+    }) };
+    const auth = { type: 'api', key: 'test-key', metadata: { mode: 'studio', baseURL: serverURL } };
+    const chat = {
+      model: 'gemini-4-hydrogen',
+      stream: false,
+      messages: [{ role: 'user', content: [
+        { type: 'text', text: 'What happens in this video?' },
+        { type: 'video_url', video_url: { url: 'data:video/mp4;base64,AAAAIGZ0eXA=' } }
+      ] }]
+    };
+    const ask = async options => {
+      const plugin = await AIStudioPlugin({}, options);
+      const loader = await plugin.auth.loader(async () => auth);
+      return loader.fetch(`${serverURL}/chat/completions`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(chat)
+      });
+    };
+    try {
+      let res = await ask({ studio: { baseURL: serverURL } });
+      assert.equal(res.status, 200);
+      assert.equal((await res.json()).choices[0].message.content, 'a magpie flying');
+      assert.equal(serverRequests[serverRequests.length - 1].url, '/v1/chat/completions');
+      assert.deepEqual(JSON.parse(serverRequests[serverRequests.length - 1].body).messages, chat.messages);
+
+      const sent = serverRequests.length;
+      res = await ask({ studio: { baseURL: serverURL, allowVideos: false } });
+      assert.equal(res.status, 400);
+      const err = await res.json();
+      assert.match(err.error.message, /Video input is turned off/);
+      assert.match(err.error.message, /\{"studio":\{"allowVideos":true\}\}/);
       assert.equal(serverRequests.length, sent, 'nothing refused reached the service');
     } finally {
       delete serverResponses['/v1/chat/completions'];
