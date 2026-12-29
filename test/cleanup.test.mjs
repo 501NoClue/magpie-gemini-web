@@ -129,6 +129,9 @@ describe('Automatic & Manual Cleanup of Downloaded Assets', () => {
     fs.mkdirSync(path.join(dataDir, '.install.tmp.abcd'), { recursive: true });
     fs.mkdirSync(path.join(dataDir, '.package.stage.abcd'), { recursive: true });
     fs.mkdirSync(path.join(dataDir, '.package.backup.abcd'), { recursive: true });
+    fs.writeFileSync(path.join(dataDir, '.studio-breakaway.ps1'), '# leftover helper\n', { mode: 0o600 });
+    fs.writeFileSync(path.join(dataDir, 'backend.breakaway.json'), '{}\n', { mode: 0o600 });
+    fs.writeFileSync(path.join(dataDir, 'backend.breakaway.pid'), '1\n', { mode: 0o600 });
 
     // Create Camoufox runtime files (~300 MB archive + unpacked browser)
     const camoufoxDir = path.join(dataDir, 'runtime', 'camoufox', 'Camoufox.app', 'Contents', 'MacOS');
@@ -159,6 +162,9 @@ describe('Automatic & Manual Cleanup of Downloaded Assets', () => {
     assert.equal(fs.existsSync(path.join(dataDir, 'backend.pid')), false);
     assert.equal(fs.existsSync(path.join(dataDir, 'backend.launch.json')), false);
     assert.equal(fs.existsSync(path.join(dataDir, 'aistudio2api-v0.2.19-magpie.1-darwin-arm64.tar.gz')), false);
+    assert.equal(fs.existsSync(path.join(dataDir, '.studio-breakaway.ps1')), false);
+    assert.equal(fs.existsSync(path.join(dataDir, 'backend.breakaway.json')), false);
+    assert.equal(fs.existsSync(path.join(dataDir, 'backend.breakaway.pid')), false);
     assert.equal(fs.existsSync(path.join(dataDir, 'runtime')), false, 'empty runtime/ directory must be removed');
 
     // Preserved files

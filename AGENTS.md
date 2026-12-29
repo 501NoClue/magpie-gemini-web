@@ -31,7 +31,7 @@ Keep this file compact and link-checked: every path reference is validated by `s
 
 | Invariant / Hazard | Local & CI Enforcer |
 | :--- | :--- |
-| No raw kill-zero probes, layer crossings, bare npm imports, CRLF shebangs, or dangling `AGENTS.md` paths | `scripts/check-guardrails.mjs` (via `npm run check` and `.github/workflows/test.yml`) |
+| No raw kill-zero probes, layer crossings, bare npm imports, CRLF shebangs, dangling `AGENTS.md` paths, or `cmd.exe` Studio breakaway launches | `scripts/check-guardrails.mjs` (via `npm run check` and `.github/workflows/test.yml`) |
 | Lock protocol mutual exclusion, single maintenance, live-owner safety, crash/zombie/PID-reuse recovery | `test/studio-lock-model.test.mjs` (BFS model checker + mutation proofs + property tests) |
 | Published npm `latest` CDN dist-tag propagation & clean pack verification | `scripts/verify-published-package.mjs`, `.github/workflows/verify-package.yml` |
 | Pre-publish cleanliness, backend asset reachability, and converged tag/workflow release | `scripts/release-plugin.mjs` (`npm run release:plugin -- --dry-run`) |
