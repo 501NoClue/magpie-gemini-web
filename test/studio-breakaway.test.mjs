@@ -24,8 +24,17 @@ import {
 
 function tempDir(t, name = 'studio-breakaway-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), name));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
   return dir;
+}
+
+async function stopPid(pid) {
+  if (!pid) return;
+  try { process.kill(pid); } catch {}
+  const deadline = Date.now() + 5000;
+  while (processAlive(pid) && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
 }
 
 function writeLivePid(pidPath, pid = process.pid) {
@@ -432,14 +441,14 @@ describe('Windows Studio Job Object breakaway', () => {
     fs.writeFileSync(probe, [
       "'use strict';",
       "const fs = require('node:fs');",
+      "fs.writeSync(1, 'probe-out\\n');",
+      "fs.writeSync(2, 'probe-err\\n');",
       'fs.writeFileSync(process.env.BREAKAWAY_MARKER, JSON.stringify({',
       '  argv: process.argv,',
       '  cwd: process.cwd(),',
       '  https: process.env.HTTPS_PROXY,',
       '  marker: process.env.BREAKAWAY_MARKER',
       '}));',
-      "process.stdout.write('probe-out\\n');",
-      "process.stderr.write('probe-err\\n');",
       'setTimeout(() => {}, 30000);',
       ''
     ].join('\n'));
@@ -447,60 +456,65 @@ describe('Windows Studio Job Object breakaway', () => {
     const authDir = path.join(dataDir, 'auth');
     const args = [probe, '-open-ui=false', `-auth=${authDir}`];
     let launchedPid;
-    t.after(() => {
-      if (launchedPid) {
-        try { process.kill(launchedPid); } catch {}
-      }
-    });
+    try {
+      const child = await startManagedStudioProcess({
+        binPath: process.execPath,
+        args,
+        dataDir,
+        env: {
+          PATH: process.env.PATH,
+          SystemRoot: process.env.SystemRoot,
+          HTTPS_PROXY: '',
+          HTTP_PROXY: '',
+          ALL_PROXY: '',
+          BREAKAWAY_MARKER: marker
+        },
+        platform: 'win32',
+        pidWaitMs: 20000,
+        cimLaunchFn: async info => {
+          const helper = spawn(powershellExe(), [
+            '-NoProfile',
+            '-NonInteractive',
+            '-WindowStyle', 'Hidden',
+            '-ExecutionPolicy', 'Bypass',
+            '-File',
+            path.join(dataDir, BREAKAWAY_SCRIPT),
+            info.specPath
+          ], {
+            cwd: dataDir,
+            stdio: 'ignore',
+            windowsHide: true
+          });
+          return { helperPid: helper.pid };
+        }
+      });
+      launchedPid = child.pid;
+      assert.equal(child.breakaway, true);
+      assert.equal(processAlive(child.pid), true);
 
-    const child = await startManagedStudioProcess({
-      binPath: process.execPath,
-      args,
-      dataDir,
-      env: {
-        PATH: process.env.PATH,
-        SystemRoot: process.env.SystemRoot,
-        HTTPS_PROXY: '',
-        HTTP_PROXY: '',
-        ALL_PROXY: '',
-        BREAKAWAY_MARKER: marker
-      },
-      platform: 'win32',
-      pidWaitMs: 20000,
-      cimLaunchFn: async info => {
-        const helper = spawn(powershellExe(), [
-          '-NoProfile',
-          '-NonInteractive',
-          '-WindowStyle', 'Hidden',
-          '-ExecutionPolicy', 'Bypass',
-          '-File',
-          path.join(dataDir, BREAKAWAY_SCRIPT),
-          info.specPath
-        ], {
-          cwd: dataDir,
-          stdio: 'ignore',
-          windowsHide: true
-        });
-        return { helperPid: helper.pid };
+      const deadline = Date.now() + 10000;
+      while (!fs.existsSync(marker) && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 50));
       }
-    });
-    launchedPid = child.pid;
-    assert.equal(child.breakaway, true);
-    assert.equal(processAlive(child.pid), true);
+      const seen = JSON.parse(fs.readFileSync(marker, 'utf8'));
+      assert.equal(seen.argv[1], probe);
+      assert.equal(seen.argv[2], '-open-ui=false');
+      assert.equal(seen.argv[3], `-auth=${authDir}`);
+      assert.equal(path.resolve(seen.cwd), path.resolve(dataDir));
+      assert.equal(seen.https, '');
 
-    const deadline = Date.now() + 10000;
-    while (!fs.existsSync(marker) && Date.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, 50));
+      const logPath = path.join(dataDir, 'backend.log');
+      const logDeadline = Date.now() + 5000;
+      let log = fs.readFileSync(logPath, 'utf8');
+      while ((!/probe-out/.test(log) || !/probe-err/.test(log)) && Date.now() < logDeadline) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+        log = fs.readFileSync(logPath, 'utf8');
+      }
+      assert.match(log, /prior-log/);
+      assert.match(log, /probe-out/);
+      assert.match(log, /probe-err/);
+    } finally {
+      await stopPid(launchedPid);
     }
-    const seen = JSON.parse(fs.readFileSync(marker, 'utf8'));
-    assert.equal(seen.argv[1], probe);
-    assert.equal(seen.argv[2], '-open-ui=false');
-    assert.equal(seen.argv[3], `-auth=${authDir}`);
-    assert.equal(path.resolve(seen.cwd), path.resolve(dataDir));
-    assert.equal(seen.https, '');
-    const log = fs.readFileSync(path.join(dataDir, 'backend.log'), 'utf8');
-    assert.match(log, /prior-log/);
-    assert.match(log, /probe-out/);
-    assert.match(log, /probe-err/);
   });
 });
