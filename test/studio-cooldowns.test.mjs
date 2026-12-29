@@ -9,6 +9,7 @@ import {
   boundStudioAccount,
   matchStudioCooldown,
   resetStudioCooldowns,
+  studioCooldownModelId,
   studioCooldownResponse,
   studioSearchEnabled,
   STUDIO_COOLDOWN_TTL_MS
@@ -257,10 +258,54 @@ describe('AI Studio single-account binding and cooldown gate', () => {
     assert.equal(boundStudioAccount({ metadata: { managed: true, account: ' account-a ' } }), 'account-a');
     assert.equal(boundStudioAccount({ metadata: { managed: true, accounts: ['account-a'] } }), '');
     assert.equal(studioSearchEnabled('gemini-4-argon-search', {}), true);
+    assert.equal(studioSearchEnabled('gemini-4-argon-search(high)', {}), true);
+    assert.equal(studioSearchEnabled('models/gemini-4-argon-search', {}), true);
     assert.equal(studioSearchEnabled('gemini-4-argon', { tools: [{ type: 'web_search' }] }), true);
     assert.equal(studioSearchEnabled('gemini-4-argon', { tools: [{ googleSearch: {} }] }), true);
+    assert.equal(studioSearchEnabled('gemini-4-argon', { tools: [{ googleSearchRetrieval: {} }] }), true);
     assert.equal(studioSearchEnabled('gemini-4-argon', { web_search_options: {} }), true);
     assert.equal(studioSearchEnabled('gemini-4-argon', { tools: [{ type: 'function', function: { name: 'read' } }] }), false);
+    assert.equal(studioCooldownModelId('models/gemini-4-neon-search(high)'), 'gemini-4-neon');
+    const neonUntil = until;
+    const neonCooling = [{
+      account_id: 'account-a', channel: 'playground', model_id: 'gemini-4-neon', scope: 'gemini-4-neon', until: neonUntil
+    }];
+    assert.equal(matchStudioCooldown(neonCooling, 'account-a', 'gemini-4-neon-search', true, now).kind, 'model');
+    assert.equal(matchStudioCooldown(neonCooling, 'account-a', 'models/gemini-4-neon', false, now).kind, 'model');
+    assert.equal(matchStudioCooldown(neonCooling, 'account-a', 'gemini-4-neon(high)', false, now).kind, 'model');
+  });
+
+  it('blocks -search aliases and models/ prefixes when the base model is cooling', async () => {
+    const setup = standInSetup('managed-key');
+    const until = new Date(Date.now() + 120_000).toISOString();
+    try {
+      cooldownHandler = (_req, res) => {
+        res.writeHead(200, jsonHeaders);
+        res.end(JSON.stringify({
+          cooldowns: [{
+            account_id: 'account-a',
+            channel: 'playground',
+            model_id: 'gemini-4-neon',
+            scope: 'gemini-4-neon',
+            until
+          }]
+        }));
+      };
+      const loader = await loaderFor({ managed: true, account: 'account-a' });
+      for (const model of ['gemini-4-neon-search', 'models/gemini-4-neon', 'gemini-4-neon(high)']) {
+        const blocked = await chat(loader, {
+          model,
+          messages: [{ role: 'user', content: 'hi' }]
+        });
+        assert.equal(blocked.status, 429, model);
+        const body = await blocked.json();
+        assert.equal(body.error.type, 'quota_exceeded');
+        assert.match(body.error.message, /for this model/);
+      }
+      assert.equal(chatHits().length, 0);
+    } finally {
+      setup.remove();
+    }
   });
 
   it('formats model-scoped and account-wide 429s for Magpie routing', async () => {
@@ -517,6 +562,44 @@ describe('AI Studio single-account binding and cooldown gate', () => {
       const next = await chat(loader, body);
       assert.equal(next.status, 200);
       assert.ok(reads > readsAfterInvalidate, 'the in-flight snapshot must not refill the cache after a 429');
+    } finally {
+      setup.remove();
+    }
+  });
+
+  it('does not fail-open concurrent chats when the first caller aborts the shared cooldown read', async () => {
+    const setup = standInSetup('managed-key');
+    const until = new Date(Date.now() + 120_000).toISOString();
+    try {
+      cooldownHandler = (_req, res) => {
+        setTimeout(() => {
+          res.writeHead(200, jsonHeaders);
+          res.end(JSON.stringify({
+            cooldowns: [{
+              account_id: 'account-a',
+              channel: 'playground',
+              model_id: 'gemini-4-argon',
+              scope: 'gemini-4-argon',
+              until
+            }]
+          }));
+        }, 120);
+      };
+      const loader = await loaderFor({ managed: true, account: 'account-a' });
+      const body = { model: 'gemini-4-argon', messages: [{ role: 'user', content: 'hi' }] };
+      const controller = new AbortController();
+      const first = loader.fetch(`${serverURL}/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: controller.signal
+      });
+      const second = chat(loader, body);
+      setTimeout(() => controller.abort(), 20);
+      await assert.rejects(first, err => err?.name === 'AbortError' || /abort/i.test(String(err?.message || err)));
+      const blocked = await second;
+      assert.equal(blocked.status, 429);
+      assert.equal(chatHits().length, 0);
     } finally {
       setup.remove();
     }
