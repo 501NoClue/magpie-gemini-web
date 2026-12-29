@@ -24,7 +24,9 @@ import {
 
 function tempDir(t, name = 'studio-breakaway-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), name));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  t.after(() => {
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 150 }); } catch {}
+  });
   return dir;
 }
 
@@ -497,7 +499,7 @@ describe('Windows Studio Job Object breakaway', () => {
             path.join(dataDir, BREAKAWAY_SCRIPT),
             info.specPath
           ], {
-            cwd: dataDir,
+            cwd: os.tmpdir(),
             stdio: 'ignore',
             windowsHide: true
           });
