@@ -304,6 +304,7 @@ function mapFileToSubsystemsAndTests(file, state) {
   } else if (/^lib\/studio\/.*\.mjs$/.test(file)) {
     state.subsystems.add('studio-runtime');
     state.tests.add('test/studio-native.test.mjs');
+    state.tests.add('test/studio-breakaway.test.mjs');
     state.tests.add('test/studio-official.test.mjs');
     state.tests.add('test/studio-connect.test.mjs');
     state.tests.add('test/studio-connect-legacy.test.mjs');
