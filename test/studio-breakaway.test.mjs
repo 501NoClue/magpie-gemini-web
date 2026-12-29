@@ -24,7 +24,7 @@ import {
 
 function tempDir(t, name = 'studio-breakaway-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), name));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   return dir;
 }
 
@@ -35,6 +35,21 @@ async function stopPid(pid) {
   while (processAlive(pid) && Date.now() < deadline) {
     await new Promise(resolve => setTimeout(resolve, 50));
   }
+}
+
+function waitForChildExit(child, timeoutMs = 5000) {
+  if (!child) return Promise.resolve();
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise(resolve => {
+    const timer = setTimeout(resolve, timeoutMs);
+    const done = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    child.once('exit', done);
+    child.once('close', done);
+    if (child.exitCode !== null || child.signalCode !== null) done();
+  });
 }
 
 function writeLivePid(pidPath, pid = process.pid) {
@@ -456,6 +471,7 @@ describe('Windows Studio Job Object breakaway', () => {
     const authDir = path.join(dataDir, 'auth');
     const args = [probe, '-open-ui=false', `-auth=${authDir}`];
     let launchedPid;
+    let helper;
     try {
       const child = await startManagedStudioProcess({
         binPath: process.execPath,
@@ -472,7 +488,7 @@ describe('Windows Studio Job Object breakaway', () => {
         platform: 'win32',
         pidWaitMs: 20000,
         cimLaunchFn: async info => {
-          const helper = spawn(powershellExe(), [
+          helper = spawn(powershellExe(), [
             '-NoProfile',
             '-NonInteractive',
             '-WindowStyle', 'Hidden',
@@ -515,6 +531,10 @@ describe('Windows Studio Job Object breakaway', () => {
       assert.match(log, /probe-err/);
     } finally {
       await stopPid(launchedPid);
+      if (helper?.pid && processAlive(helper.pid)) {
+        try { helper.kill(); } catch {}
+      }
+      await waitForChildExit(helper);
     }
   });
 });
