@@ -217,6 +217,12 @@ describe('Diff interrogation and subsystem verification planner', () => {
         bun: true
       },
       {
+        file: 'lib/studio/cooldowns.mjs',
+        subsystems: ['studio-web'],
+        tests: ['test/studio-cooldowns.test.mjs', 'test/studio.test.mjs'],
+        bun: false
+      },
+      {
         file: 'lib/backend-config.mjs',
         subsystems: ['backend'],
         tests: ['test/backend.test.mjs', 'test/backend-release.test.mjs', 'test/cite.test.mjs', 'test/studio.test.mjs'],

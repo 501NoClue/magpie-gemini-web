@@ -273,6 +273,7 @@ function mapFileToSubsystemsAndTests(file, state) {
   if (file === 'lib/studio.mjs') {
     state.subsystems.add('studio-web');
     state.tests.add('test/studio.test.mjs');
+    state.tests.add('test/studio-cooldowns.test.mjs');
     state.tests.add('test/studio-migration.test.mjs');
     state.tests.add('test/studio-user-backend.test.mjs');
     state.tests.add('test/i18n.test.mjs');
@@ -289,7 +290,7 @@ function mapFileToSubsystemsAndTests(file, state) {
     if (file === 'lib/studio/connect-http.mjs') {
       state.tests.add('test/studio-page.test.mjs');
     }
-  } else if (/^lib\/studio\/(settings|models|usage|signin)\.mjs$/.test(file)) {
+  } else if (/^lib\/studio\/(settings|models|usage|signin|cooldowns)\.mjs$/.test(file)) {
     state.subsystems.add('studio-web');
     state.tests.add('test/studio.test.mjs');
     state.tests.add('test/studio-migration.test.mjs');
@@ -300,6 +301,9 @@ function mapFileToSubsystemsAndTests(file, state) {
     if (file === 'lib/studio/signin.mjs') {
       state.tests.add('test/studio-connect.test.mjs');
       state.tests.add('test/studio-page.test.mjs');
+    }
+    if (file === 'lib/studio/cooldowns.mjs') {
+      state.tests.add('test/studio-cooldowns.test.mjs');
     }
   } else if (/^lib\/studio\/.*\.mjs$/.test(file)) {
     state.subsystems.add('studio-runtime');
@@ -348,7 +352,7 @@ function mapFileToSubsystemsAndTests(file, state) {
     file.startsWith('lib/studio-connect') ||
     /^lib\/studio\/connect-[^/]+\.mjs$/.test(file) ||
     file === 'lib/studio/signin.mjs' ||
-    (/^lib\/studio\/.*\.mjs$/.test(file) && !/^lib\/studio\/(settings|models|usage)\.mjs$/.test(file)) ||
+    (/^lib\/studio\/.*\.mjs$/.test(file) && !/^lib\/studio\/(settings|models|usage|cooldowns)\.mjs$/.test(file)) ||
     /^scripts\/studio.*\.mjs$/.test(file) ||
     /^test\/studio-connect.*\.test\.mjs$/.test(file)
   ) {
