@@ -20,7 +20,7 @@ Keep this file compact and link-checked: every path reference is validated by `s
 | Gemini Web plugin, backend & setup | `index.mjs`, `lib/web-forward.mjs`, `lib/web-auth.mjs`, `lib/backend.mjs`, `lib/backend-config.mjs`, `lib/backend-images.mjs`, `lib/backend-models.mjs`, `lib/setup.mjs`, `lib/proxy-recovery.mjs`, `lib/cite.mjs` | `test/backend.test.mjs`, `test/setup.test.mjs`, `test/cite.test.mjs`, `test/task.test.mjs` |
 | Native Gemini Web daemon & lifecycle | `lib/native.mjs`, `lib/native-config.mjs`, `lib/native-lifecycle.mjs` | `test/native.test.mjs`, `test/backend-release.test.mjs`, `test/zombie.test.mjs` |
 | Studio cross-host lock & updater | `lib/studio-updates.mjs`, `docs/models/studio-lock-protocol.tla` | `test/studio-updates.test.mjs`, `test/studio-update-outcomes.test.mjs`, `test/studio-lock-model.test.mjs` |
-| Studio lifecycle, native install & web plugin | `lib/studio-native.mjs`, `lib/studio.mjs`, `lib/studio/`, `lib/studio-upstream.mjs` | `test/studio-native.test.mjs`, `test/studio.test.mjs`, `test/studio-official.test.mjs`, `test/studio-pins.test.mjs` |
+| Studio lifecycle, native install & web plugin | `lib/studio-native.mjs`, `lib/studio.mjs`, `lib/studio/`, `lib/studio-upstream.mjs` | `test/studio-native.test.mjs`, `test/studio-breakaway.test.mjs`, `test/studio.test.mjs`, `test/studio-official.test.mjs`, `test/studio-pins.test.mjs` |
 | Studio connect UI & Bun runtime | `lib/studio-connect.mjs`, `lib/studio-connect-legacy.mjs`, `lib/studio-page.mjs`, `lib/studio/connect-http.mjs`, `lib/studio/connect-proxy.mjs`, `lib/usage.mjs` | `test/studio-connect.test.mjs`, `test/studio-connect-legacy.test.mjs` (Node & `bun test`), `test/studio-page.test.mjs`, `test/usage.test.mjs` |
 | Plugin UI language | `lib/i18n.mjs` | `test/i18n.test.mjs` |
 | Standalone cleanup & uninstall watcher | `lib/cleanup.mjs`, `lib/cleanup-detached.cjs` | `test/cleanup.test.mjs`, `test/cleanup-detached.test.mjs` |
@@ -31,7 +31,7 @@ Keep this file compact and link-checked: every path reference is validated by `s
 
 | Invariant / Hazard | Local & CI Enforcer |
 | :--- | :--- |
-| No raw kill-zero probes, layer crossings, bare npm imports, CRLF shebangs, or dangling `AGENTS.md` paths | `scripts/check-guardrails.mjs` (via `npm run check` and `.github/workflows/test.yml`) |
+| No raw kill-zero probes, layer crossings, bare npm imports, CRLF shebangs, dangling `AGENTS.md` paths, or `cmd.exe` Studio breakaway launches | `scripts/check-guardrails.mjs` (via `npm run check` and `.github/workflows/test.yml`) |
 | Lock protocol mutual exclusion, single maintenance, live-owner safety, crash/zombie/PID-reuse recovery | `test/studio-lock-model.test.mjs` (BFS model checker + mutation proofs + property tests) |
 | Published npm `latest` CDN dist-tag propagation & clean pack verification | `scripts/verify-published-package.mjs`, `.github/workflows/verify-package.yml` |
 | Pre-publish cleanliness, backend asset reachability, and converged tag/workflow release | `scripts/release-plugin.mjs` (`npm run release:plugin -- --dry-run`) |

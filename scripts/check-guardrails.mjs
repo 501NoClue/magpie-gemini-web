@@ -20,7 +20,8 @@ export const RULES = [
   'no-external-or-bare-imports',
   'closed-package-files-graph',
   'unix-shebang-lf',
-  'agents-doc-links-valid'
+  'agents-doc-links-valid',
+  'studio-breakaway-no-cmd'
 ];
 
 const REGEX_BEFORE_KEYWORDS = new Set([
@@ -806,7 +807,29 @@ export function checkGuardrails({ rootDir = REPO_ROOT } = {}) {
     }
   }
 
-  // Rule 6: agents-doc-links-valid
+  // Rule 6: studio-breakaway-no-cmd
+  // Launching aistudio2api.exe through cmd.exe /c expands %VAR% and treats &, |,
+  // <, >, and ^ as operators. The WMI helper must CreateProcess the service directly.
+  const breakawayRel = 'lib/studio/win-breakaway.mjs';
+  const breakawayAbs = path.join(root, breakawayRel);
+  if (fs.existsSync(breakawayAbs)) {
+    const lines = fs.readFileSync(breakawayAbs, 'utf8').split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i].trim();
+      if (trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) continue;
+      if (/cmd\.exe/i.test(lines[i]) || /windowsLogRedirectArguments/.test(lines[i])) {
+        violations.push({
+          rule: 'studio-breakaway-no-cmd',
+          file: breakawayRel,
+          line: i + 1,
+          message: 'Windows Studio breakaway must start aistudio2api.exe without cmd.exe so path metacharacters and %VAR% stay literal.',
+          fix: 'CreateProcess the service from the WMI helper with an append-opened backend.log handle; do not wrap the launch in cmd.exe /c.'
+        });
+      }
+    }
+  }
+
+  // Rule 7: agents-doc-links-valid
   const agentsPath = path.join(root, 'AGENTS.md');
   if (fs.existsSync(agentsPath)) {
     const agents = fs.readFileSync(agentsPath, 'utf8');

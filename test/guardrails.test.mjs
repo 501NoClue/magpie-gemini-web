@@ -208,4 +208,18 @@ describe('Static guardrails', () => {
     assert.equal(killZero[0].file, 'lib/shared/bad.mjs');
     assert.equal(killZero[0].line, 2);
   });
+
+  it('fails studio-breakaway-no-cmd when the helper launches through cmd.exe', t => {
+    const root = makeTempRepo(t);
+    fs.mkdirSync(path.join(root, 'lib', 'studio'), { recursive: true });
+    fs.writeFileSync(
+      path.join(root, 'lib', 'studio', 'win-breakaway.mjs'),
+      "// cmd.exe in a comment is allowed\nexport const cmd = 'C:\\\\Windows\\\\System32\\\\cmd.exe';\n"
+    );
+    const result = checkGuardrails({ rootDir: root });
+    const hits = result.violations.filter(v => v.rule === 'studio-breakaway-no-cmd');
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0].file, 'lib/studio/win-breakaway.mjs');
+    assert.equal(hits[0].line, 2);
+  });
 });

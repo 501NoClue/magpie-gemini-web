@@ -201,7 +201,7 @@ describe('Diff interrogation and subsystem verification planner', () => {
       {
         file: 'lib/studio/lifecycle.mjs',
         subsystems: ['studio-runtime'],
-        tests: ['test/studio-native.test.mjs', 'test/studio-official.test.mjs', 'test/studio-user-backend.test.mjs', 'test/zombie.test.mjs'],
+        tests: ['test/studio-native.test.mjs', 'test/studio-breakaway.test.mjs', 'test/studio-official.test.mjs', 'test/studio-user-backend.test.mjs', 'test/zombie.test.mjs'],
         bun: true
       },
       {
