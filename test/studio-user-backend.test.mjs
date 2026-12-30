@@ -349,6 +349,7 @@ describe('User-managed AIStudio2API', () => {
       process.kill(child.pid, 0);
       assert.equal(computeFileHash(f.bin), hash);
       assert.equal(localStudio(f.options).backendMode, 'user');
+      assert.equal(fs.existsSync(path.join(f.dataDir, 'config.json')), true, 'user-managed config must survive uninstall cleanup');
       assert.equal(fs.readFileSync(path.join(f.dataDir, 'runtime', 'camoufox', 'keep'), 'utf8'), 'user runtime');
       assert.equal(fs.readFileSync(path.join(f.dataDir, 'package', 'old-asset'), 'utf8'), 'previous bundled asset');
     } finally { await endChild(child); }

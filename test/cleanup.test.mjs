@@ -10,8 +10,13 @@ import { once } from 'node:events';
 import {
   cleanStudio,
   hasStudioAssets,
+  hasStudioPersistedState,
   ensureStudioConfig,
-  computeFileHash
+  computeFileHash,
+  saveStudioProxy,
+  registerStudioHost,
+  purgeStudioPersistedState,
+  studioConfigKind
 } from '../lib/studio-native.mjs';
 import { STUDIO_VERSION, PINNED_ARCHIVES } from './helpers/studio-legacy.mjs';
 import {
@@ -26,7 +31,8 @@ import {
   isPluginInMagpie,
   cleanDownloadedAssets,
   registerMagpieCleanup,
-  ensureDetachedWatcher
+  ensureDetachedWatcher,
+  hasDownloadedAssets
 } from '../lib/cleanup.mjs';
 import { GeminiWebPlugin } from '../index.mjs';
 
@@ -78,11 +84,17 @@ describe('Automatic & Manual Cleanup of Downloaded Assets', () => {
     }
   });
 
+  let savedXdgConfigHome;
+
   before(() => {
     tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-cleanup-test-'));
+    savedXdgConfigHome = process.env.XDG_CONFIG_HOME;
+    process.env.XDG_CONFIG_HOME = path.join(tmpRoot, 'xdg');
   });
 
   after(() => {
+    if (savedXdgConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = savedXdgConfigHome;
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   });
 
@@ -288,6 +300,10 @@ describe('Automatic & Manual Cleanup of Downloaded Assets', () => {
     fs.writeFileSync(path.join(studioDir, 'runtime', 'camoufox', 'camoufox-bin'), 'browser');
     fs.mkdirSync(path.join(studioDir, 'auth', 'keep@gmail.com'), { recursive: true });
     fs.writeFileSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'storage-state.json'), '{}');
+    fs.writeFileSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'account.json'), JSON.stringify({
+      label: 'keep@gmail.com', enabled: true, proxy: 'http://127.0.0.1:7890', locale: '', timezone: ''
+    }));
+    saveStudioProxy(studioDir, 'http://127.0.0.1:7890');
 
     // Populate Web downloaded assets + db
     fs.mkdirSync(path.join(webDir, 'bin'), { recursive: true });
@@ -315,6 +331,9 @@ describe('Automatic & Manual Cleanup of Downloaded Assets', () => {
       await sleep(300);
       assert.equal(hasStudioAssets(studioDir), true, 'disabling plugin must not delete Studio assets');
       assert.equal(hasBackendAssets(webDir), true, 'disabling plugin must not delete Web assets');
+      assert.equal(fs.existsSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'storage-state.json')), true, 'disabling plugin must keep Studio auth');
+      assert.equal(fs.existsSync(path.join(studioDir, 'config.json')), true, 'disabling plugin must keep Studio config.json');
+      assert.equal(fs.existsSync(path.join(studioDir, '.env')), true, 'disabling plugin must keep Studio .env');
 
       // Step 2: User deletes plugin in Magpie -> entry removed from plugins.json
       fs.writeFileSync(path.join(magpieDir, 'plugins.json'), JSON.stringify({
@@ -322,14 +341,16 @@ describe('Automatic & Manual Cleanup of Downloaded Assets', () => {
       }));
 
       const deadline = Date.now() + 30000;
-      while (Date.now() < deadline && (hasStudioAssets(studioDir) || hasBackendAssets(webDir))) {
+      while (Date.now() < deadline && hasDownloadedAssets({ studioDir, webDir })) {
         await sleep(100);
       }
 
       assert.equal(hasStudioAssets(studioDir), false, 'Studio downloaded assets must be removed upon uninstall');
+      assert.equal(hasStudioPersistedState(studioDir), false, 'Studio persisted account and proxy state must be removed upon uninstall');
       assert.equal(hasBackendAssets(webDir), false, 'Web downloaded assets must be removed upon uninstall');
-      assert.equal(fs.existsSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'storage-state.json')), true, 'Studio auth must be preserved');
-      assert.equal(fs.existsSync(path.join(studioDir, 'config.json')), true, 'Studio config.json must be preserved');
+      assert.equal(fs.existsSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'storage-state.json')), false, 'Studio auth must be removed on plugin uninstall');
+      assert.equal(fs.existsSync(path.join(studioDir, 'config.json')), false, 'Studio config.json must be removed on plugin uninstall');
+      assert.equal(fs.existsSync(path.join(studioDir, '.env')), false, 'Studio .env proxy must be removed on plugin uninstall');
       assert.equal(fs.existsSync(path.join(webDir, 'gemini.db')), true, 'Web gemini.db must be preserved');
       assert.equal(fs.existsSync(path.join(webDir, 'secrets.json')), true, 'Web secrets.json must be preserved');
     } finally {
@@ -410,10 +431,11 @@ describe('Automatic & Manual Cleanup of Downloaded Assets', () => {
       handle.triggerIfRemoved();
 
       const deadline1 = Date.now() + 30000;
-      while (Date.now() < deadline1 && (hasStudioAssets(studioDir) || hasBackendAssets(webDir))) {
+      while (Date.now() < deadline1 && hasDownloadedAssets({ studioDir, webDir })) {
         await sleep(80);
       }
       assert.equal(hasStudioAssets(studioDir), false, '1st removal must clean Studio assets');
+      assert.equal(hasStudioPersistedState(studioDir), false, '1st removal must clear Studio persisted state');
       assert.equal(hasBackendAssets(webDir), false, '1st removal must clean Web assets');
 
       // Wait for 1st watcher to exit and clear pidFile
@@ -436,10 +458,11 @@ describe('Automatic & Manual Cleanup of Downloaded Assets', () => {
       handle.triggerIfRemoved();
 
       const deadline2 = Date.now() + 30000;
-      while (Date.now() < deadline2 && (hasStudioAssets(studioDir) || hasBackendAssets(webDir))) {
+      while (Date.now() < deadline2 && hasDownloadedAssets({ studioDir, webDir })) {
         await sleep(80);
       }
       assert.equal(hasStudioAssets(studioDir), false, '2nd removal must also clean Studio assets');
+      assert.equal(hasStudioPersistedState(studioDir), false, '2nd removal must also clear Studio persisted state');
       assert.equal(hasBackendAssets(webDir), false, '2nd removal must also clean Web assets');
     } finally {
       handle.close();
@@ -674,10 +697,11 @@ describe('Automatic & Manual Cleanup of Downloaded Assets', () => {
       // Now remove permanently and confirm cleanup still succeeds after debounce
       fs.writeFileSync(pluginsPath, JSON.stringify({ plugins: [] }));
       const deadline = Date.now() + 15000;
-      while (Date.now() < deadline && (hasStudioAssets(studioDir) || hasBackendAssets(webDir))) {
+      while (Date.now() < deadline && hasDownloadedAssets({ studioDir, webDir })) {
         await sleep(80);
       }
       assert.equal(hasStudioAssets(studioDir), false, 'confirmed removal must clean Studio assets');
+      assert.equal(hasStudioPersistedState(studioDir), false, 'confirmed removal must clear Studio persisted state');
       assert.equal(hasBackendAssets(webDir), false, 'confirmed removal must clean Web assets');
     } finally {
       fs.rmSync(pidFile, { force: true });
@@ -965,5 +989,296 @@ describe('Automatic & Manual Cleanup of Downloaded Assets', () => {
       handle.close();
       fs.rmSync(pidFile, { force: true });
     }
+  });
+
+  it('15. leftover Studio config without binaries still starts the watcher and is wiped on uninstall', async () => {
+    const magpieDir = path.join(tmpRoot, 'magpie-leftover');
+    const studioDir = path.join(tmpRoot, 'studio-leftover');
+    const webDir = path.join(tmpRoot, 'web-leftover');
+    const pidFile = path.join(tmpRoot, 'watcher-leftover.pid');
+
+    fs.mkdirSync(magpieDir, { recursive: true });
+    fs.writeFileSync(path.join(magpieDir, 'plugins.json'), JSON.stringify({
+      plugins: [{ spec: 'magpie-gemini-web' }]
+    }));
+    await configureStudio(studioDir);
+    saveStudioProxy(studioDir, 'http://127.0.0.1:7890');
+    fs.mkdirSync(path.join(studioDir, 'auth', 'stale@gmail.com'), { recursive: true });
+    fs.writeFileSync(path.join(studioDir, 'auth', 'stale@gmail.com', 'account.json'), JSON.stringify({
+      label: 'stale@gmail.com', enabled: true, proxy: 'http://127.0.0.1:7890'
+    }));
+    fs.mkdirSync(webDir, { recursive: true });
+
+    assert.equal(hasStudioAssets(studioDir), false, 'leftover config is not a downloaded asset');
+    assert.equal(hasStudioPersistedState(studioDir), true, 'leftover config and accounts count as persisted state');
+
+    const watcher = ensureDetachedWatcher({
+      magpieDir,
+      studioDir,
+      webDir,
+      pidFile,
+      pollMs: 80,
+      spawnFn: spawnWatcher
+    });
+    assert.ok(watcher?.pid, 'watcher must start for leftover persisted Studio state');
+
+    try {
+      fs.writeFileSync(path.join(magpieDir, 'plugins.json'), JSON.stringify({ plugins: [] }));
+      const deadline = Date.now() + 30000;
+      while (Date.now() < deadline && hasStudioPersistedState(studioDir)) {
+        await sleep(80);
+      }
+      assert.equal(hasStudioPersistedState(studioDir), false, 'uninstall must wipe leftover Studio proxy and accounts');
+      assert.equal(fs.existsSync(path.join(studioDir, 'config.json')), false);
+      assert.equal(fs.existsSync(path.join(studioDir, '.env')), false);
+      assert.equal(fs.existsSync(path.join(studioDir, 'auth')), false);
+    } finally {
+      fs.rmSync(pidFile, { force: true });
+    }
+  });
+
+  it('16. invalid or unreadable Studio config never deletes auth, config.json, or .env', async () => {
+    const studioDir = path.join(tmpRoot, 'studio-invalid-config');
+    const webDir = path.join(tmpRoot, 'web-invalid-config');
+    await configureStudio(studioDir);
+    saveStudioProxy(studioDir, 'http://127.0.0.1:7890');
+    fs.mkdirSync(path.join(studioDir, 'auth', 'keep@gmail.com'), { recursive: true });
+    fs.writeFileSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'account.json'), JSON.stringify({
+      label: 'keep@gmail.com', enabled: true, proxy: 'http://127.0.0.1:7890'
+    }));
+    fs.writeFileSync(path.join(studioDir, 'config.json'), JSON.stringify({
+      version: 1,
+      backend: { mode: 'typo' }
+    }, null, 2) + '\n');
+    fs.mkdirSync(webDir, { recursive: true });
+
+    assert.equal(studioConfigKind(studioDir), 'invalid');
+    assert.equal(hasStudioPersistedState(studioDir), false, 'corrupt config must not keep arming persisted-state cleanup');
+
+    const invalid = await cleanDownloadedAssets({ studioDir, webDir });
+    assert.equal(invalid.studio.persisted?.purged, false);
+    assert.equal(fs.existsSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'account.json')), true);
+    assert.equal(fs.existsSync(path.join(studioDir, 'config.json')), true);
+    assert.equal(fs.existsSync(path.join(studioDir, '.env')), true);
+    assert.equal((await purgeStudioPersistedState({ dataDir: studioDir })).skipped, 'invalid_config');
+
+    fs.rmSync(path.join(studioDir, 'config.json'), { force: true });
+    fs.mkdirSync(path.join(studioDir, 'config.json'));
+    assert.equal(studioConfigKind(studioDir), 'invalid');
+    const unreadable = await cleanDownloadedAssets({ studioDir, webDir });
+    assert.equal(unreadable.studio.persisted?.purged, false);
+    assert.equal(fs.existsSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'account.json')), true);
+    assert.equal(fs.existsSync(path.join(studioDir, 'config.json')), true);
+    assert.equal(fs.existsSync(path.join(studioDir, '.env')), true);
+  });
+
+  it('17. uninstalling one Magpie host keeps shared Studio state while another host still has the plugin', async () => {
+    const studioDir = path.join(tmpRoot, 'studio-shared-hosts');
+    const webDir = path.join(tmpRoot, 'web-shared-hosts');
+    const hostA = path.join(tmpRoot, 'magpie-host-a');
+    const hostB = path.join(tmpRoot, 'magpie-host-b');
+    fs.mkdirSync(hostA, { recursive: true });
+    fs.mkdirSync(hostB, { recursive: true });
+    fs.writeFileSync(path.join(hostA, 'plugins.json'), JSON.stringify({ plugins: [{ spec: 'magpie-gemini-web' }] }));
+    fs.writeFileSync(path.join(hostB, 'plugins.json'), JSON.stringify({ plugins: [{ spec: 'magpie-gemini-web' }] }));
+    await configureStudio(studioDir);
+    saveStudioProxy(studioDir, 'http://127.0.0.1:7890');
+    fs.mkdirSync(path.join(studioDir, 'auth', 'keep@gmail.com'), { recursive: true });
+    fs.writeFileSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'account.json'), JSON.stringify({
+      label: 'keep@gmail.com', enabled: true, proxy: 'http://127.0.0.1:7890'
+    }));
+    fs.mkdirSync(path.join(studioDir, 'package'), { recursive: true });
+    fs.writeFileSync(path.join(studioDir, 'package', process.platform === 'win32' ? 'aistudio2api.exe' : 'aistudio2api'), 'bin');
+    fs.mkdirSync(webDir, { recursive: true });
+    registerStudioHost(studioDir, hostA);
+    registerStudioHost(studioDir, hostB);
+
+    fs.writeFileSync(path.join(hostA, 'plugins.json'), JSON.stringify({ plugins: [] }));
+    const first = await cleanDownloadedAssets({ studioDir, webDir, magpieDir: hostA });
+    assert.equal(first.studio.skipped, 'other_host');
+    assert.equal(fs.existsSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'account.json')), true);
+    assert.equal(fs.existsSync(path.join(studioDir, 'config.json')), true);
+    assert.equal(fs.existsSync(path.join(studioDir, '.env')), true);
+    assert.equal(hasStudioAssets(studioDir), true, 'shared binaries must stay while another host still has the plugin');
+
+    fs.writeFileSync(path.join(hostB, 'plugins.json'), JSON.stringify({ plugins: [] }));
+    const second = await cleanDownloadedAssets({ studioDir, webDir, magpieDir: hostB });
+    assert.equal(second.studio.persisted?.purged, true);
+    assert.equal(fs.existsSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'account.json')), false);
+    assert.equal(fs.existsSync(path.join(studioDir, 'config.json')), false);
+    assert.equal(fs.existsSync(path.join(studioDir, '.env')), false);
+  });
+
+  it('18. disable, transient uninstall, and upgrade keep Studio auth, config.json, and .env', async () => {
+    const magpieDir = path.join(tmpRoot, 'magpie-preserve-state');
+    const studioDir = path.join(tmpRoot, 'studio-preserve-state');
+    const webDir = path.join(tmpRoot, 'web-preserve-state');
+    const pidFile = path.join(tmpRoot, 'watcher-preserve-state.pid');
+    const pluginsPath = path.join(magpieDir, 'plugins.json');
+
+    fs.mkdirSync(magpieDir, { recursive: true });
+    fs.writeFileSync(pluginsPath, JSON.stringify({ plugins: [{ spec: 'magpie-gemini-web' }] }));
+    await configureStudio(studioDir);
+    saveStudioProxy(studioDir, 'http://127.0.0.1:7890');
+    fs.mkdirSync(path.join(studioDir, 'auth', 'keep@gmail.com'), { recursive: true });
+    fs.writeFileSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'account.json'), JSON.stringify({
+      label: 'keep@gmail.com', enabled: true, proxy: 'http://127.0.0.1:7890'
+    }));
+    fs.mkdirSync(path.join(webDir, 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(webDir, 'bin', process.platform === 'win32' ? 'gemini-web2api-go.exe' : 'gemini-web2api-go'), 'web-bin');
+
+    const handle = registerMagpieCleanup({ directory: magpieDir }, {
+      studioDir,
+      webDir,
+      pidFile,
+      pollMs: 80,
+      confirmDelayMs: 250,
+      spawnFn: spawnWatcher
+    });
+    assert.ok(handle?.pid);
+
+    const assertPreserved = label => {
+      assert.equal(fs.existsSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'account.json')), true, `${label} must keep Studio auth`);
+      assert.equal(fs.existsSync(path.join(studioDir, 'config.json')), true, `${label} must keep Studio config.json`);
+      assert.equal(fs.existsSync(path.join(studioDir, '.env')), true, `${label} must keep Studio .env`);
+    };
+
+    try {
+      fs.writeFileSync(pluginsPath, JSON.stringify({ plugins: [{ spec: 'magpie-gemini-web', off: true }] }));
+      await sleep(300);
+      assertPreserved('disable');
+
+      fs.writeFileSync(pluginsPath, JSON.stringify({ plugins: [{ spec: 'magpie-gemini-web' }] }));
+      await sleep(150);
+      fs.writeFileSync(pluginsPath, JSON.stringify({ plugins: [] }));
+      handle.triggerIfRemoved();
+      await sleep(80);
+      fs.writeFileSync(pluginsPath, JSON.stringify({ plugins: [{ spec: 'magpie-gemini-web' }] }));
+      await sleep(400);
+      assertPreserved('transient uninstall');
+
+      fs.writeFileSync(pluginsPath, JSON.stringify({ plugins: [{ spec: 'magpie-gemini-web@0.21.10' }] }));
+      await sleep(300);
+      assertPreserved('upgrade');
+    } finally {
+      handle.close();
+      fs.rmSync(pidFile, { force: true });
+    }
+  });
+
+  it('19. unreadable managed host metadata never deletes shared Studio auth, config.json, or .env', async () => {
+    const studioDir = path.join(tmpRoot, 'studio-hosts-unreadable');
+    const webDir = path.join(tmpRoot, 'web-hosts-unreadable');
+    const hostA = path.join(tmpRoot, 'magpie-host-unreadable-a');
+    const hostB = path.join(tmpRoot, 'magpie-host-unreadable-b');
+    fs.mkdirSync(hostA, { recursive: true });
+    fs.mkdirSync(hostB, { recursive: true });
+    fs.writeFileSync(path.join(hostA, 'plugins.json'), JSON.stringify({ plugins: [] }));
+    fs.writeFileSync(path.join(hostB, 'plugins.json'), JSON.stringify({ plugins: [{ spec: 'magpie-gemini-web' }] }));
+    await configureStudio(studioDir);
+    saveStudioProxy(studioDir, 'http://127.0.0.1:7890');
+    fs.mkdirSync(path.join(studioDir, 'auth', 'keep@gmail.com'), { recursive: true });
+    fs.writeFileSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'account.json'), JSON.stringify({
+      label: 'keep@gmail.com', enabled: true, proxy: 'http://127.0.0.1:7890'
+    }));
+    fs.mkdirSync(webDir, { recursive: true });
+    registerStudioHost(studioDir, hostA);
+    registerStudioHost(studioDir, hostB);
+    fs.writeFileSync(path.join(studioDir, 'managed-hosts.json'), '{not-json', { mode: 0o600 });
+
+    const cleaned = await cleanDownloadedAssets({ studioDir, webDir, magpieDir: hostA });
+    assert.equal(cleaned.studio.skipped, 'hosts_unreadable');
+    assert.equal(fs.existsSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'account.json')), true);
+    assert.equal(fs.existsSync(path.join(studioDir, 'config.json')), true);
+    assert.equal(fs.existsSync(path.join(studioDir, '.env')), true);
+  });
+
+  it('20. custom-dir uninstall keeps shared Studio state while the default Magpie config dir still has the plugin', async () => {
+    const studioDir = path.join(tmpRoot, 'studio-default-peer');
+    const webDir = path.join(tmpRoot, 'web-default-peer');
+    const customDir = path.join(tmpRoot, 'magpie-custom-peer');
+    const defaultDir = path.join(process.env.XDG_CONFIG_HOME, 'magpie');
+    fs.mkdirSync(customDir, { recursive: true });
+    fs.mkdirSync(defaultDir, { recursive: true });
+    fs.writeFileSync(path.join(customDir, 'plugins.json'), JSON.stringify({ plugins: [] }));
+    fs.writeFileSync(path.join(defaultDir, 'plugins.json'), JSON.stringify({
+      plugins: [{ spec: 'magpie-gemini-web' }]
+    }));
+    await configureStudio(studioDir);
+    saveStudioProxy(studioDir, 'http://127.0.0.1:7890');
+    fs.mkdirSync(path.join(studioDir, 'auth', 'keep@gmail.com'), { recursive: true });
+    fs.writeFileSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'account.json'), JSON.stringify({
+      label: 'keep@gmail.com', enabled: true, proxy: 'http://127.0.0.1:7890'
+    }));
+    fs.mkdirSync(webDir, { recursive: true });
+    registerStudioHost(studioDir, customDir);
+
+    const first = await cleanDownloadedAssets({ studioDir, webDir, magpieDir: customDir });
+    assert.equal(first.studio.skipped, 'other_host');
+    assert.equal(fs.existsSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'account.json')), true);
+    assert.equal(fs.existsSync(path.join(studioDir, 'config.json')), true);
+    assert.equal(fs.existsSync(path.join(studioDir, '.env')), true);
+
+    fs.writeFileSync(path.join(defaultDir, 'plugins.json'), JSON.stringify({ plugins: [] }));
+    const second = await cleanDownloadedAssets({ studioDir, webDir, magpieDir: customDir });
+    assert.equal(second.studio.persisted?.purged, true);
+    assert.equal(fs.existsSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'account.json')), false);
+    assert.equal(fs.existsSync(path.join(studioDir, 'config.json')), false);
+    assert.equal(fs.existsSync(path.join(studioDir, '.env')), false);
+  });
+
+  it('21. corrupt default Magpie plugins.json blocks custom-dir uninstall from purging shared Studio state', async () => {
+    const studioDir = path.join(tmpRoot, 'studio-default-corrupt');
+    const webDir = path.join(tmpRoot, 'web-default-corrupt');
+    const customDir = path.join(tmpRoot, 'magpie-custom-corrupt');
+    const defaultDir = path.join(tmpRoot, 'magpie-default-corrupt');
+    fs.mkdirSync(customDir, { recursive: true });
+    fs.mkdirSync(defaultDir, { recursive: true });
+    fs.writeFileSync(path.join(customDir, 'plugins.json'), JSON.stringify({ plugins: [] }));
+    fs.writeFileSync(path.join(defaultDir, 'plugins.json'), '{not-json');
+    await configureStudio(studioDir);
+    saveStudioProxy(studioDir, 'http://127.0.0.1:7890');
+    fs.mkdirSync(path.join(studioDir, 'auth', 'keep@gmail.com'), { recursive: true });
+    fs.writeFileSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'account.json'), JSON.stringify({
+      label: 'keep@gmail.com', enabled: true, proxy: 'http://127.0.0.1:7890'
+    }));
+    fs.mkdirSync(webDir, { recursive: true });
+    registerStudioHost(studioDir, customDir);
+
+    const cleaned = await cleanDownloadedAssets({
+      studioDir,
+      webDir,
+      magpieDir: customDir,
+      defaultMagpieDir: defaultDir
+    });
+    assert.equal(cleaned.studio.skipped, 'other_host');
+    assert.equal(fs.existsSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'account.json')), true);
+    assert.equal(fs.existsSync(path.join(studioDir, 'config.json')), true);
+    assert.equal(fs.existsSync(path.join(studioDir, '.env')), true);
+
+    fs.rmSync(path.join(defaultDir, 'plugins.json'), { force: true });
+    fs.mkdirSync(path.join(defaultDir, 'plugins.json'));
+    const unreadable = await cleanDownloadedAssets({
+      studioDir,
+      webDir,
+      magpieDir: customDir,
+      defaultMagpieDir: defaultDir
+    });
+    assert.equal(unreadable.studio.skipped, 'other_host');
+    assert.equal(fs.existsSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'account.json')), true);
+    assert.equal(fs.existsSync(path.join(studioDir, 'config.json')), true);
+    assert.equal(fs.existsSync(path.join(studioDir, '.env')), true);
+
+    fs.rmSync(path.join(defaultDir, 'plugins.json'), { recursive: true, force: true });
+    const missing = await cleanDownloadedAssets({
+      studioDir,
+      webDir,
+      magpieDir: customDir,
+      defaultMagpieDir: defaultDir
+    });
+    assert.equal(missing.studio.persisted?.purged, true);
+    assert.equal(fs.existsSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'account.json')), false);
+    assert.equal(fs.existsSync(path.join(studioDir, 'config.json')), false);
+    assert.equal(fs.existsSync(path.join(studioDir, '.env')), false);
   });
 });
