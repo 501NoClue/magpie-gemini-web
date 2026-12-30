@@ -10,8 +10,10 @@ import { once } from 'node:events';
 import {
   cleanStudio,
   hasStudioAssets,
+  hasStudioPersistedState,
   ensureStudioConfig,
-  computeFileHash
+  computeFileHash,
+  saveStudioProxy
 } from '../lib/studio-native.mjs';
 import { STUDIO_VERSION, PINNED_ARCHIVES } from './helpers/studio-legacy.mjs';
 import {
@@ -26,7 +28,8 @@ import {
   isPluginInMagpie,
   cleanDownloadedAssets,
   registerMagpieCleanup,
-  ensureDetachedWatcher
+  ensureDetachedWatcher,
+  hasDownloadedAssets
 } from '../lib/cleanup.mjs';
 import { GeminiWebPlugin } from '../index.mjs';
 
@@ -288,6 +291,10 @@ describe('Automatic & Manual Cleanup of Downloaded Assets', () => {
     fs.writeFileSync(path.join(studioDir, 'runtime', 'camoufox', 'camoufox-bin'), 'browser');
     fs.mkdirSync(path.join(studioDir, 'auth', 'keep@gmail.com'), { recursive: true });
     fs.writeFileSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'storage-state.json'), '{}');
+    fs.writeFileSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'account.json'), JSON.stringify({
+      label: 'keep@gmail.com', enabled: true, proxy: 'http://127.0.0.1:7890', locale: '', timezone: ''
+    }));
+    saveStudioProxy(studioDir, 'http://127.0.0.1:7890');
 
     // Populate Web downloaded assets + db
     fs.mkdirSync(path.join(webDir, 'bin'), { recursive: true });
@@ -322,14 +329,16 @@ describe('Automatic & Manual Cleanup of Downloaded Assets', () => {
       }));
 
       const deadline = Date.now() + 30000;
-      while (Date.now() < deadline && (hasStudioAssets(studioDir) || hasBackendAssets(webDir))) {
+      while (Date.now() < deadline && hasDownloadedAssets({ studioDir, webDir })) {
         await sleep(100);
       }
 
       assert.equal(hasStudioAssets(studioDir), false, 'Studio downloaded assets must be removed upon uninstall');
+      assert.equal(hasStudioPersistedState(studioDir), false, 'Studio persisted account and proxy state must be removed upon uninstall');
       assert.equal(hasBackendAssets(webDir), false, 'Web downloaded assets must be removed upon uninstall');
-      assert.equal(fs.existsSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'storage-state.json')), true, 'Studio auth must be preserved');
-      assert.equal(fs.existsSync(path.join(studioDir, 'config.json')), true, 'Studio config.json must be preserved');
+      assert.equal(fs.existsSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'storage-state.json')), false, 'Studio auth must be removed on plugin uninstall');
+      assert.equal(fs.existsSync(path.join(studioDir, 'config.json')), false, 'Studio config.json must be removed on plugin uninstall');
+      assert.equal(fs.existsSync(path.join(studioDir, '.env')), false, 'Studio .env proxy must be removed on plugin uninstall');
       assert.equal(fs.existsSync(path.join(webDir, 'gemini.db')), true, 'Web gemini.db must be preserved');
       assert.equal(fs.existsSync(path.join(webDir, 'secrets.json')), true, 'Web secrets.json must be preserved');
     } finally {
@@ -410,10 +419,11 @@ describe('Automatic & Manual Cleanup of Downloaded Assets', () => {
       handle.triggerIfRemoved();
 
       const deadline1 = Date.now() + 30000;
-      while (Date.now() < deadline1 && (hasStudioAssets(studioDir) || hasBackendAssets(webDir))) {
+      while (Date.now() < deadline1 && hasDownloadedAssets({ studioDir, webDir })) {
         await sleep(80);
       }
       assert.equal(hasStudioAssets(studioDir), false, '1st removal must clean Studio assets');
+      assert.equal(hasStudioPersistedState(studioDir), false, '1st removal must clear Studio persisted state');
       assert.equal(hasBackendAssets(webDir), false, '1st removal must clean Web assets');
 
       // Wait for 1st watcher to exit and clear pidFile
@@ -436,10 +446,11 @@ describe('Automatic & Manual Cleanup of Downloaded Assets', () => {
       handle.triggerIfRemoved();
 
       const deadline2 = Date.now() + 30000;
-      while (Date.now() < deadline2 && (hasStudioAssets(studioDir) || hasBackendAssets(webDir))) {
+      while (Date.now() < deadline2 && hasDownloadedAssets({ studioDir, webDir })) {
         await sleep(80);
       }
       assert.equal(hasStudioAssets(studioDir), false, '2nd removal must also clean Studio assets');
+      assert.equal(hasStudioPersistedState(studioDir), false, '2nd removal must also clear Studio persisted state');
       assert.equal(hasBackendAssets(webDir), false, '2nd removal must also clean Web assets');
     } finally {
       handle.close();
@@ -674,10 +685,11 @@ describe('Automatic & Manual Cleanup of Downloaded Assets', () => {
       // Now remove permanently and confirm cleanup still succeeds after debounce
       fs.writeFileSync(pluginsPath, JSON.stringify({ plugins: [] }));
       const deadline = Date.now() + 15000;
-      while (Date.now() < deadline && (hasStudioAssets(studioDir) || hasBackendAssets(webDir))) {
+      while (Date.now() < deadline && hasDownloadedAssets({ studioDir, webDir })) {
         await sleep(80);
       }
       assert.equal(hasStudioAssets(studioDir), false, 'confirmed removal must clean Studio assets');
+      assert.equal(hasStudioPersistedState(studioDir), false, 'confirmed removal must clear Studio persisted state');
       assert.equal(hasBackendAssets(webDir), false, 'confirmed removal must clean Web assets');
     } finally {
       fs.rmSync(pidFile, { force: true });
@@ -963,6 +975,52 @@ describe('Automatic & Manual Cleanup of Downloaded Assets', () => {
       assert.ok(Number.isInteger(handle.pid) && handle.pid > 0, 'watcher should re-arm after transient removal');
     } finally {
       handle.close();
+      fs.rmSync(pidFile, { force: true });
+    }
+  });
+
+  it('15. leftover Studio config without binaries still starts the watcher and is wiped on uninstall', async () => {
+    const magpieDir = path.join(tmpRoot, 'magpie-leftover');
+    const studioDir = path.join(tmpRoot, 'studio-leftover');
+    const webDir = path.join(tmpRoot, 'web-leftover');
+    const pidFile = path.join(tmpRoot, 'watcher-leftover.pid');
+
+    fs.mkdirSync(magpieDir, { recursive: true });
+    fs.writeFileSync(path.join(magpieDir, 'plugins.json'), JSON.stringify({
+      plugins: [{ spec: 'magpie-gemini-web' }]
+    }));
+    await configureStudio(studioDir);
+    saveStudioProxy(studioDir, 'http://127.0.0.1:7890');
+    fs.mkdirSync(path.join(studioDir, 'auth', 'stale@gmail.com'), { recursive: true });
+    fs.writeFileSync(path.join(studioDir, 'auth', 'stale@gmail.com', 'account.json'), JSON.stringify({
+      label: 'stale@gmail.com', enabled: true, proxy: 'http://127.0.0.1:7890'
+    }));
+    fs.mkdirSync(webDir, { recursive: true });
+
+    assert.equal(hasStudioAssets(studioDir), false, 'leftover config is not a downloaded asset');
+    assert.equal(hasStudioPersistedState(studioDir), true, 'leftover config and accounts count as persisted state');
+
+    const watcher = ensureDetachedWatcher({
+      magpieDir,
+      studioDir,
+      webDir,
+      pidFile,
+      pollMs: 80,
+      spawnFn: spawnWatcher
+    });
+    assert.ok(watcher?.pid, 'watcher must start for leftover persisted Studio state');
+
+    try {
+      fs.writeFileSync(path.join(magpieDir, 'plugins.json'), JSON.stringify({ plugins: [] }));
+      const deadline = Date.now() + 30000;
+      while (Date.now() < deadline && hasStudioPersistedState(studioDir)) {
+        await sleep(80);
+      }
+      assert.equal(hasStudioPersistedState(studioDir), false, 'uninstall must wipe leftover Studio proxy and accounts');
+      assert.equal(fs.existsSync(path.join(studioDir, 'config.json')), false);
+      assert.equal(fs.existsSync(path.join(studioDir, '.env')), false);
+      assert.equal(fs.existsSync(path.join(studioDir, 'auth')), false);
+    } finally {
       fs.rmSync(pidFile, { force: true });
     }
   });
