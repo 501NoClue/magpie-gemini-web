@@ -155,8 +155,8 @@ describe('AI Studio Magpie proxy synchronization', () => {
     });
 
     const hinted = await applyMagpieStudioProxy({ dataDir, magpieDir });
-    assert.equal(hinted.source, 'account');
-    assert.equal(readStudioEnv(dataDir).PROXY, 'socks5://127.0.0.1:1080');
+    assert.equal(hinted.source, 'provider');
+    assert.equal(readStudioEnv(dataDir).PROXY, 'http://127.0.0.1:8000');
     assert.equal(listStudioAccountConfigs(dataDir)[0].config.proxy, 'socks5://127.0.0.1:1080');
 
     writeMagpie(magpieDir, {
@@ -178,12 +178,12 @@ describe('AI Studio Magpie proxy synchronization', () => {
     const account = await applyMagpieStudioProxy({
       dataDir, magpieDir, magpieAccount: 'keep@gmail.com'
     });
-    assert.equal(account.source, 'account');
-    assert.equal(readStudioEnv(dataDir).PROXY, 'socks5://127.0.0.1:1080');
+    assert.equal(account.source, 'provider');
+    assert.equal(readStudioEnv(dataDir).PROXY, 'http://127.0.0.1:8000');
     assert.equal(listStudioAccountConfigs(dataDir)[0].config.proxy, 'socks5://127.0.0.1:1080');
   });
 
-  it('mixed Magpie Direct and URL accounts keep per-account proxies and a Direct service PROXY', async () => {
+  it('mixed Magpie Direct and URL accounts keep per-account proxies without rewriting service PROXY when provider inherits', async () => {
     const dataDir = path.join(tmpRoot, 'mixed-accounts');
     const magpieDir = path.join(tmpRoot, 'mixed-accounts-magpie');
     ensureStudioConfig(dataDir, undefined, { port: await freePort() });
@@ -206,7 +206,7 @@ describe('AI Studio Magpie proxy synchronization', () => {
       dataDir, magpieDir, magpieAccount: 'proxy@gmail.com'
     });
     assert.equal(applied.owned, true);
-    assert.equal(readStudioEnv(dataDir).PROXY, '');
+    assert.equal(readStudioEnv(dataDir).PROXY, 'http://127.0.0.1:7890');
     const byId = Object.fromEntries(listStudioAccountConfigs(dataDir).map(entry => [entry.id, entry.config.proxy]));
     assert.equal(byId['direct@gmail.com'], '');
     assert.equal(byId['proxy@gmail.com'], 'http://127.0.0.1:8000');
@@ -243,8 +243,108 @@ describe('AI Studio Magpie proxy synchronization', () => {
     });
     assert.equal(applied.source, 'account');
     assert.equal(applied.direct, true);
-    assert.equal(readStudioEnv(dataDir).PROXY, '');
+    assert.equal(readStudioEnv(dataDir).PROXY, 'http://127.0.0.1:7890');
     assert.equal(listStudioAccountConfigs(dataDir)[0].config.proxy, '');
+  });
+
+  it('Magpie Direct on one account leaves the other account proxy and service PROXY intact when provider inherits', async () => {
+    const dataDir = path.join(tmpRoot, 'one-account-direct');
+    const magpieDir = path.join(tmpRoot, 'one-account-direct-magpie');
+    ensureStudioConfig(dataDir, undefined, { port: await freePort() });
+    saveStudioProxy(dataDir, 'http://127.0.0.1:7890');
+    writeAccount(dataDir, 'direct@gmail.com', 'http://127.0.0.1:7890');
+    writeAccount(dataDir, 'keep@gmail.com', 'socks5://127.0.0.1:1080');
+    writeMagpie(magpieDir, {
+      settings: { proxy: '' },
+      providers: [{
+        id: 'ai-studio',
+        proxy: '',
+        accountProxies: { 'direct@gmail.com': 'direct' }
+      }]
+    });
+
+    const applied = await applyMagpieStudioProxy({ dataDir, magpieDir });
+    assert.equal(applied.owned, true);
+    assert.equal(readStudioEnv(dataDir).PROXY, 'http://127.0.0.1:7890');
+    const byId = Object.fromEntries(listStudioAccountConfigs(dataDir).map(entry => [entry.id, entry.config.proxy]));
+    assert.equal(byId['direct@gmail.com'], '');
+    assert.equal(byId['keep@gmail.com'], 'socks5://127.0.0.1:1080');
+  });
+
+  it('startup with two Magpie accountProxies entries syncs each configured account', async () => {
+    const dataDir = path.join(tmpRoot, 'startup-two-accounts');
+    const magpieDir = path.join(tmpRoot, 'startup-two-accounts-magpie');
+    ensureStudioConfig(dataDir, undefined, { port: await freePort() });
+    saveStudioProxy(dataDir, 'http://127.0.0.1:7890');
+    writeAccount(dataDir, 'one@gmail.com', 'http://127.0.0.1:1');
+    writeAccount(dataDir, 'two@gmail.com', 'http://127.0.0.1:2');
+    writeMagpie(magpieDir, {
+      settings: { proxy: '' },
+      providers: [{
+        id: 'ai-studio',
+        proxy: '',
+        accountProxies: {
+          'one@gmail.com': 'direct',
+          'two@gmail.com': 'http://127.0.0.1:9000'
+        }
+      }]
+    });
+
+    const applied = await applyMagpieStudioProxy({ dataDir, magpieDir });
+    assert.equal(applied.owned, true);
+    assert.equal(readStudioEnv(dataDir).PROXY, 'http://127.0.0.1:7890');
+    const byId = Object.fromEntries(listStudioAccountConfigs(dataDir).map(entry => [entry.id, entry.config.proxy]));
+    assert.equal(byId['one@gmail.com'], '');
+    assert.equal(byId['two@gmail.com'], 'http://127.0.0.1:9000');
+  });
+
+  it('Magpie proxy sync leaves a user-managed backend .env and account.json untouched', async () => {
+    const dataDir = path.join(tmpRoot, 'user-backend-proxy');
+    const magpieDir = path.join(tmpRoot, 'user-backend-proxy-magpie');
+    const bin = path.join(tmpRoot, process.platform === 'win32' ? 'user-aistudio2api.exe' : 'user-aistudio2api');
+    fs.writeFileSync(bin, 'user-bin', { mode: 0o755 });
+    ensureStudioConfig(dataDir, undefined, { port: await freePort() });
+    const config = JSON.parse(fs.readFileSync(path.join(dataDir, 'config.json'), 'utf8'));
+    config.backend = { mode: 'user', binaryPath: bin };
+    fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify(config, null, 2) + '\n');
+    saveStudioProxy(dataDir, 'http://127.0.0.1:7890');
+    writeAccount(dataDir, 'keep@gmail.com', 'socks5://127.0.0.1:1080');
+    const envBefore = fs.readFileSync(path.join(dataDir, '.env'), 'utf8');
+    const accountBefore = fs.readFileSync(path.join(dataDir, 'auth', 'keep@gmail.com', 'account.json'), 'utf8');
+    writeMagpie(magpieDir, {
+      settings: { proxy: 'direct' },
+      providers: [{
+        id: 'ai-studio',
+        proxy: 'http://127.0.0.1:8000',
+        accountProxies: { 'keep@gmail.com': 'direct' }
+      }]
+    });
+
+    const applied = await applyMagpieStudioProxy({ dataDir, magpieDir, magpieAccount: 'keep@gmail.com' });
+    assert.equal(applied.skipped, 'user_backend');
+    assert.equal(applied.changed, false);
+    assert.equal(fs.readFileSync(path.join(dataDir, '.env'), 'utf8'), envBefore);
+    assert.equal(fs.readFileSync(path.join(dataDir, 'auth', 'keep@gmail.com', 'account.json'), 'utf8'), accountBefore);
+  });
+
+  it('Magpie proxy sync leaves files untouched when config.json is invalid', async () => {
+    const dataDir = path.join(tmpRoot, 'invalid-config-proxy');
+    const magpieDir = path.join(tmpRoot, 'invalid-config-proxy-magpie');
+    ensureStudioConfig(dataDir, undefined, { port: await freePort() });
+    saveStudioProxy(dataDir, 'http://127.0.0.1:7890');
+    writeAccount(dataDir, 'keep@gmail.com', 'socks5://127.0.0.1:1080');
+    fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({ backend: { mode: 'typo' } }, null, 2) + '\n');
+    const envBefore = fs.readFileSync(path.join(dataDir, '.env'), 'utf8');
+    const accountBefore = fs.readFileSync(path.join(dataDir, 'auth', 'keep@gmail.com', 'account.json'), 'utf8');
+    writeMagpie(magpieDir, {
+      settings: { proxy: 'direct' },
+      providers: [{ id: 'ai-studio', proxy: 'direct' }]
+    });
+
+    const applied = await applyMagpieStudioProxy({ dataDir, magpieDir });
+    assert.equal(applied.skipped, 'invalid_config');
+    assert.equal(fs.readFileSync(path.join(dataDir, '.env'), 'utf8'), envBefore);
+    assert.equal(fs.readFileSync(path.join(dataDir, 'auth', 'keep@gmail.com', 'account.json'), 'utf8'), accountBefore);
   });
 
   it('studio.proxy still wins over Magpie Direct, and cookie import follows Magpie when owned', async () => {
