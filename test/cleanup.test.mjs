@@ -1226,4 +1226,59 @@ describe('Automatic & Manual Cleanup of Downloaded Assets', () => {
     assert.equal(fs.existsSync(path.join(studioDir, 'config.json')), false);
     assert.equal(fs.existsSync(path.join(studioDir, '.env')), false);
   });
+
+  it('21. corrupt default Magpie plugins.json blocks custom-dir uninstall from purging shared Studio state', async () => {
+    const studioDir = path.join(tmpRoot, 'studio-default-corrupt');
+    const webDir = path.join(tmpRoot, 'web-default-corrupt');
+    const customDir = path.join(tmpRoot, 'magpie-custom-corrupt');
+    const defaultDir = path.join(tmpRoot, 'magpie-default-corrupt');
+    fs.mkdirSync(customDir, { recursive: true });
+    fs.mkdirSync(defaultDir, { recursive: true });
+    fs.writeFileSync(path.join(customDir, 'plugins.json'), JSON.stringify({ plugins: [] }));
+    fs.writeFileSync(path.join(defaultDir, 'plugins.json'), '{not-json');
+    await configureStudio(studioDir);
+    saveStudioProxy(studioDir, 'http://127.0.0.1:7890');
+    fs.mkdirSync(path.join(studioDir, 'auth', 'keep@gmail.com'), { recursive: true });
+    fs.writeFileSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'account.json'), JSON.stringify({
+      label: 'keep@gmail.com', enabled: true, proxy: 'http://127.0.0.1:7890'
+    }));
+    fs.mkdirSync(webDir, { recursive: true });
+    registerStudioHost(studioDir, customDir);
+
+    const cleaned = await cleanDownloadedAssets({
+      studioDir,
+      webDir,
+      magpieDir: customDir,
+      defaultMagpieDir: defaultDir
+    });
+    assert.equal(cleaned.studio.skipped, 'other_host');
+    assert.equal(fs.existsSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'account.json')), true);
+    assert.equal(fs.existsSync(path.join(studioDir, 'config.json')), true);
+    assert.equal(fs.existsSync(path.join(studioDir, '.env')), true);
+
+    fs.rmSync(path.join(defaultDir, 'plugins.json'), { force: true });
+    fs.mkdirSync(path.join(defaultDir, 'plugins.json'));
+    const unreadable = await cleanDownloadedAssets({
+      studioDir,
+      webDir,
+      magpieDir: customDir,
+      defaultMagpieDir: defaultDir
+    });
+    assert.equal(unreadable.studio.skipped, 'other_host');
+    assert.equal(fs.existsSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'account.json')), true);
+    assert.equal(fs.existsSync(path.join(studioDir, 'config.json')), true);
+    assert.equal(fs.existsSync(path.join(studioDir, '.env')), true);
+
+    fs.rmSync(path.join(defaultDir, 'plugins.json'), { recursive: true, force: true });
+    const missing = await cleanDownloadedAssets({
+      studioDir,
+      webDir,
+      magpieDir: customDir,
+      defaultMagpieDir: defaultDir
+    });
+    assert.equal(missing.studio.persisted?.purged, true);
+    assert.equal(fs.existsSync(path.join(studioDir, 'auth', 'keep@gmail.com', 'account.json')), false);
+    assert.equal(fs.existsSync(path.join(studioDir, 'config.json')), false);
+    assert.equal(fs.existsSync(path.join(studioDir, '.env')), false);
+  });
 });
